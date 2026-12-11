@@ -8,6 +8,23 @@
  */
 
 -- ---------------------------------------------------------------------------
+-- Add an explicit arrival classification, separate from session lifecycle.
+-- ---------------------------------------------------------------------------
+
+alter table public.attendance_sessions
+  add column if not exists arrival_status text not null default 'unscheduled'
+  check (arrival_status in ('early', 'on_time', 'late', 'unscheduled'));
+
+update public.attendance_sessions
+set arrival_status = case
+  when scheduled_start is null then 'unscheduled'
+  when clock_in_at < scheduled_start then 'early'
+  when late_minutes > 0 then 'late'
+  else 'on_time'
+end
+where arrival_status = 'unscheduled' and scheduled_start is not null;
+
+-- ---------------------------------------------------------------------------
 -- Tighten sensitive table privileges
 -- ---------------------------------------------------------------------------
 
@@ -219,6 +236,7 @@ declare
   v_template_id uuid := null;
   v_distance double precision := null;
   v_late integer := 0;
+  v_arrival_status text := 'unscheduled';
 begin
   if v_user is null then
     raise exception 'UNAUTHENTICATED: sign in first';
@@ -341,25 +359,33 @@ begin
   )))
   limit 1;
 
-  if v_template_id is not null and v_sched_start is not null then
-    v_late := greatest(
-      0,
-      ceil(extract(epoch from (v_now - v_sched_start)) / 60 - v_grace)
-    )::integer;
+  if v_template_id is null or v_sched_start is null then
+    raise exception 'NO_SCHEDULED_SHIFT: you are not scheduled to work at this organisation today. Contact your manager if an exception is required';
   end if;
+
+  v_late := greatest(
+    0,
+    ceil(extract(epoch from (v_now - v_sched_start)) / 60 - v_grace)
+  )::integer;
+
+  v_arrival_status := case
+    when v_now < v_sched_start then 'early'
+    when v_late > 0 then 'late'
+    else 'on_time'
+  end;
 
   insert into public.attendance_sessions (
     organisation_id, employee_id, work_location_id, shift_template_id, shift_date,
     scheduled_start, scheduled_end, clock_in_at, clock_in_source,
     clock_in_lat, clock_in_lng, clock_in_distance_m, clock_in_verification,
-    late_minutes, status, idempotency_key
+    late_minutes, arrival_status, status, idempotency_key
   )
   values (
     p_organisation_id, v_employee.id, p_work_location_id, v_template_id, v_shift_date,
     v_sched_start, v_sched_end, v_now, 'web',
     p_lat, p_lng, v_distance,
     case when v_distance is not null then 'gps' else 'manual' end,
-    v_late, 'open', p_idempotency_key
+    v_late, v_arrival_status, 'open', p_idempotency_key
   )
   returning * into v_session;
 
@@ -602,6 +628,7 @@ declare
   v_gross integer := null;
   v_net integer := null;
   v_grace integer := 0;
+  v_arrival_status text := 'unscheduled';
   v_user uuid := auth.uid();
   v_employee_user uuid;
   v_original_value timestamptz;
@@ -677,6 +704,11 @@ begin
       0,
       ceil(extract(epoch from (v_session.clock_in_at - v_session.scheduled_start)) / 60 - coalesce(v_grace, 0))
     )::integer;
+    v_arrival_status := case
+      when v_session.clock_in_at < v_session.scheduled_start then 'early'
+      when v_new_late > 0 then 'late'
+      else 'on_time'
+    end;
   end if;
 
   if v_session.clock_out_at is not null then
@@ -693,6 +725,7 @@ begin
 
   update public.attendance_sessions
   set late_minutes = v_new_late,
+      arrival_status = v_arrival_status,
       gross_minutes = v_gross,
       net_minutes = v_net,
       status = case when v_session.clock_out_at is null then 'open' else 'complete' end
