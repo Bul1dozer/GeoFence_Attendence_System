@@ -1,0 +1,282 @@
+import { useCallback, useEffect, useState } from 'react'
+import { useAuth } from '@/lib/auth'
+import { supabase } from '@/lib/supabase'
+import { Card, CardHeader, Button, Badge, ErrorMsg, SuccessMsg, EmptyState, Spinner, StatCard } from '@/components/ui'
+import { fmtTime, fmtMinutes, fmtDate } from '@/lib/format'
+import { cleanErr } from '@/pages/OnboardingPage'
+import { LogIn, LogOut as LogOutIcon, MapPin, Clock } from 'lucide-react'
+
+interface Session {
+  id: string
+  shift_date: string
+  clock_in_at: string
+  clock_out_at: string | null
+  late_minutes: number
+  net_minutes: number | null
+  status: string
+  work_location_id: string | null
+}
+
+interface WorkLocation {
+  id: string
+  name: string
+  require_gps: boolean
+  geofence_radius_m: number
+}
+
+interface ShiftInfo {
+  name: string
+  start_time: string
+  end_time: string
+}
+
+function getPosition(): Promise<GeolocationPosition> {
+  return new Promise((resolve, reject) => {
+    if (!('geolocation' in navigator)) {
+      reject(new Error('GEO_UNSUPPORTED: this device cannot provide a location'))
+      return
+    }
+    navigator.geolocation.getCurrentPosition(resolve, (err) => reject(new Error(`GPS_ERROR: ${err.message}`)), {
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 0,
+    })
+  })
+}
+
+export default function MyDayPage() {
+  const { activeOrg, user, refresh } = useAuth()
+  const [employeeId, setEmployeeId] = useState<string | null>(null)
+  const [openSession, setOpenSession] = useState<Session | null>(null)
+  const [recent, setRecent] = useState<Session[]>([])
+  const [locations, setLocations] = useState<WorkLocation[]>([])
+  const [locationId, setLocationId] = useState('')
+  const [shift, setShift] = useState<ShiftInfo | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [success, setSuccess] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [monthly, setMonthly] = useState({ days: 0, late: 0, minutes: 0, lateDays: 0 })
+
+  const loadAll = useCallback(async () => {
+    if (!activeOrg || !user) return
+    setLoading(true)
+    setError(null)
+    try {
+      const { data: emp, error: empErr } = await supabase
+        .from('employees').select('id').eq('user_id', user.id).eq('organisation_id', activeOrg.id).maybeSingle()
+      if (empErr) throw empErr
+      setEmployeeId(emp?.id ?? null)
+      if (!emp) {
+        setLoading(false)
+        return
+      }
+
+      const today = new Date().toISOString().slice(0, 10)
+      const monthStart = new Date(); monthStart.setDate(1)
+      const mStart = monthStart.toISOString().slice(0, 10)
+
+      const [sessRes, recentRes, locRes, schedRes, monthRes] = await Promise.all([
+        supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).eq('status', 'open').maybeSingle(),
+        supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).gte('shift_date', mStart).order('clock_in_at', { ascending: false }).limit(10),
+        supabase.from('work_locations').select('id, name, require_gps, geofence_radius_m').eq('organisation_id', activeOrg.id).order('name'),
+        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', new Date().getDay()).is('effective_to', null).lte('effective_from', today).maybeSingle(),
+        supabase.from('attendance_sessions').select('late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
+      ])
+
+      if (sessRes.error) throw sessRes.error
+      if (recentRes.error) throw recentRes.error
+      if (locRes.error) throw locRes.error
+      if (monthRes.error) throw monthRes.error
+
+      setOpenSession(sessRes.data ?? null)
+      setRecent(recentRes.data ?? [])
+      setLocations(locRes.data ?? [])
+      if (locRes.data && locRes.data.length > 0) setLocationId((prev) => prev || locRes.data[0].id)
+      const schedData = schedRes.data as { shift_templates: ShiftInfo | ShiftInfo[] } | null
+      if (schedData?.shift_templates) {
+        const t = Array.isArray(schedData.shift_templates) ? schedData.shift_templates[0] : schedData.shift_templates
+        setShift(t)
+      }
+      const rows = monthRes.data ?? []
+      setMonthly({
+        days: rows.filter((r) => r.status === 'complete').length,
+        late: rows.reduce((a, r) => a + (r.late_minutes ?? 0), 0),
+        lateDays: rows.filter((r) => (r.late_minutes ?? 0) > 0).length,
+        minutes: rows.reduce((a, r) => a + (r.net_minutes ?? 0), 0),
+      })
+    } catch (err) {
+      setError(cleanErr(err))
+    } finally {
+      setLoading(false)
+    }
+  }, [activeOrg, user])
+
+  useEffect(() => { loadAll() }, [loadAll])
+
+  async function clockIn() {
+    if (!locationId) {
+      setError('Choose the workplace you are clocking in at')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setSuccess(null)
+    try {
+      const loc = locations.find((l) => l.id === locationId)
+      let lat: number | undefined
+      let lng: number | undefined
+      if (loc?.require_gps) {
+        const pos = await getPosition()
+        lat = pos.coords.latitude
+        lng = pos.coords.longitude
+      }
+      const { error: rpcErr } = await supabase.rpc('api_clock_in', {
+        p_work_location_id: locationId,
+        p_lat: lat ?? null,
+        p_lng: lng ?? null,
+        p_client_at: new Date().toISOString(),
+        p_idempotency_key: crypto.randomUUID(),
+      })
+      if (rpcErr) throw rpcErr
+      setSuccess('You are clocked in. Have a great shift.')
+      await loadAll()
+    } catch (err) {
+      setError(cleanErr(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function clockOut() {
+    setBusy(true)
+    setError(null)
+    setSuccess(null)
+    try {
+      const loc = locations.find((l) => l.id === openSession?.work_location_id)
+      let lat: number | undefined
+      let lng: number | undefined
+      if (loc?.require_gps) {
+        const pos = await getPosition()
+        lat = pos.coords.latitude
+        lng = pos.coords.longitude
+      }
+      const { error: rpcErr } = await supabase.rpc('api_clock_out', {
+        p_lat: lat ?? null,
+        p_lng: lng ?? null,
+        p_client_at: new Date().toISOString(),
+      })
+      if (rpcErr) throw rpcErr
+      setSuccess('You are clocked out. Your hours have been recorded.')
+      await loadAll()
+      await refresh()
+    } catch (err) {
+      setError(cleanErr(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (loading) return <Spinner />
+  if (!employeeId) {
+    return (
+      <EmptyState
+        title="No employee record in this organisation"
+        hint="Ask your HR administrator to add you to the employee register, or join with your work invite code."
+      />
+    )
+  }
+
+  const locName = (id: string | null) => locations.find((l) => l.id === id)?.name ?? '—'
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-xl font-semibold text-slate-900">My day</h1>
+        <p className="text-sm text-slate-500 mt-0.5">{fmtDate(new Date().toISOString().slice(0, 10))}</p>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard label="Days attended this month" value={monthly.days} tone="green" />
+        <StatCard label="Late arrivals" value={monthly.lateDays} tone="amber" />
+        <StatCard label="Total late minutes" value={monthly.late} tone="red" />
+        <StatCard label="Hours worked this month" value={fmtMinutes(monthly.minutes)} tone="blue" />
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader title="Attendance action" subtitle={shift ? `Scheduled shift: ${shift.name} (${shift.start_time.slice(0, 5)}–${shift.end_time.slice(0, 5)})` : 'No shift scheduled for today'} />
+          <div className="p-5 space-y-4">
+            {openSession ? (
+              <div className="rounded-lg bg-teal-50 border border-teal-200 p-4">
+                <div className="flex items-center gap-2 text-teal-900">
+                  <Clock className="h-4 w-4" />
+                  <span className="text-sm font-medium">
+                    On duty since {fmtTime(openSession.clock_in_at)} at {locName(openSession.work_location_id)}
+                  </span>
+                </div>
+                {openSession.late_minutes > 0 && (
+                  <p className="text-xs text-amber-700 mt-1">Recorded {openSession.late_minutes} min late.</p>
+                )}
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1.5">Workplace</label>
+                <select
+                  value={locationId}
+                  onChange={(e) => setLocationId(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+                >
+                  <option value="">Select workplace…</option>
+                  {locations.map((l) => (
+                    <option key={l.id} value={l.id}>{l.name} (±{l.geofence_radius_m} m{l.require_gps ? ', GPS required' : ''})</option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <ErrorMsg>{error}</ErrorMsg>
+            <SuccessMsg>{success}</SuccessMsg>
+            <div className="flex gap-3">
+              <Button onClick={clockIn} disabled={busy || !!openSession} className="flex-1">
+                <LogIn className="h-4 w-4" /> {busy ? 'Working…' : 'Clock in'}
+              </Button>
+              <Button onClick={clockOut} disabled={busy || !openSession} variant="secondary" className="flex-1">
+                <LogOutIcon className="h-4 w-4" /> {busy ? 'Working…' : 'Clock out'}
+              </Button>
+            </div>
+            <p className="text-xs text-slate-400 flex items-start gap-1.5">
+              <MapPin className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              Workplaces that require GPS verification will request your location when you press the button. The server records the official time.
+            </p>
+          </div>
+        </Card>
+
+        <Card>
+          <CardHeader title="Recent sessions" subtitle="This month's recorded attendance" />
+          {recent.length === 0 ? (
+            <EmptyState title="No sessions recorded yet" hint="Your clock-ins will appear here." />
+          ) : (
+            <ul className="divide-y divide-slate-100">
+              {recent.map((s) => (
+                <li key={s.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm text-slate-900 font-medium">{fmtDate(s.shift_date)}</p>
+                    <p className="text-xs text-slate-500">
+                      {fmtTime(s.clock_in_at)} – {s.clock_out_at ? fmtTime(s.clock_out_at) : 'on duty'}
+                      {s.net_minutes !== null && s.net_minutes !== undefined ? ` · ${fmtMinutes(s.net_minutes)}` : ''}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    {s.status === 'open' && <Badge tone="info">On duty</Badge>}
+                    {s.status === 'complete' && (s.late_minutes > 0 ? <Badge tone="warning">Late {s.late_minutes}m</Badge> : <Badge tone="success">On time</Badge>)}
+                    {s.status !== 'open' && s.status !== 'complete' && <Badge>{s.status.replace('_', ' ')}</Badge>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      </div>
+    </div>
+  )
+}
