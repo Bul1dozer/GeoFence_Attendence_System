@@ -1178,3 +1178,21 @@ $$;
 
 revoke execute on function public.api_join_organisation(text) from public, anon;
 grant execute on function public.api_join_organisation(text) to authenticated;
+
+
+-- Authorised audit readers may resolve actor names for entries they are
+-- already allowed to see; ordinary employees still see only their own profile.
+drop policy if exists "Audit readers can see organisation actors" on public.profiles;
+create policy "Audit readers can see organisation actors"
+  on public.profiles for select to authenticated
+  using (
+    exists (
+      select 1
+      from public.audit_logs al
+      join public.organisation_memberships viewer
+        on viewer.organisation_id = al.organisation_id
+      where al.actor_id = profiles.id
+        and viewer.user_id = auth.uid()
+        and viewer.role in ('owner','hr','auditor')
+    )
+  );
