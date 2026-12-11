@@ -1116,7 +1116,7 @@ begin
   select count(*)::integer into v_match_count
   from public.employees
   where organisation_id = v_org.id
-    and lower(email) = lower(v_profile.email)
+    and lower(btrim(email)) = lower(btrim(v_profile.email))
     and user_id is null
     and status = 'active';
 
@@ -1128,7 +1128,7 @@ begin
     select id into v_employee_id
     from public.employees
     where organisation_id = v_org.id
-      and lower(email) = lower(v_profile.email)
+      and lower(btrim(email)) = lower(btrim(v_profile.email))
       and user_id is null
       and status = 'active'
     limit 1
@@ -1141,7 +1141,7 @@ begin
     if exists (
       select 1 from public.employees
       where organisation_id = v_org.id
-        and lower(email) = lower(v_profile.email)
+        and lower(btrim(email)) = lower(btrim(v_profile.email))
         and user_id is not null
         and user_id <> v_user
     ) then
@@ -1273,3 +1273,24 @@ $$;
 
 revoke execute on function public.api_create_organisation(text, text) from public, anon;
 grant execute on function public.api_create_organisation(text, text) to authenticated;
+
+
+-- An email may identify only one employee record per organisation. This keeps
+-- the invitation-by-email account-linking workflow unambiguous.
+do $$
+begin
+  if exists (
+    select 1
+    from public.employees
+    where email is not null and btrim(email) <> ''
+    group by organisation_id, lower(btrim(email))
+    having count(*) > 1
+  ) then
+    raise exception 'EMPLOYEE_EMAIL_DUPLICATES: resolve duplicate employee email addresses within each organisation before applying this migration';
+  end if;
+end;
+$$;
+
+create unique index if not exists uq_employees_org_email_normalized
+  on public.employees (organisation_id, lower(btrim(email)))
+  where email is not null and btrim(email) <> '';
