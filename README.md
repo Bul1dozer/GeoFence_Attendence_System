@@ -28,7 +28,7 @@ The current web build does not yet include a native Android/iOS application, a l
 ## 1. Get the code and install dependencies
 
 ```bash
-git clone https://github.com/Bul1dozer/GeoFence_Attendence_System.git
+git clone --branch fix/review-and-run https://github.com/Bul1dozer/GeoFence_Attendence_System.git
 cd GeoFence_Attendence_System
 npm ci
 ```
@@ -109,9 +109,7 @@ GPS access works on localhost in modern browsers. A deployed application must us
 Run these checks before committing or deploying:
 
 ```bash
-npm run typecheck
-npm run lint
-npm run build
+npm run check
 ```
 
 GitHub Actions is configured to run the same checks on pushes and pull requests.
