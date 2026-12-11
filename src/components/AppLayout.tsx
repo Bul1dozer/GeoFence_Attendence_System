@@ -11,11 +11,11 @@ import type { Role } from '@/lib/auth'
 const nav: { to: string; label: string; icon: typeof LayoutDashboard; roles: Role[] }[] = [
   { to: '/app', label: 'My day', icon: LayoutDashboard, roles: ['employee', 'owner', 'hr', 'manager', 'supervisor', 'auditor'] },
   { to: '/app/attendance', label: 'Attendance', icon: Clock, roles: ['owner', 'hr', 'manager', 'supervisor', 'auditor'] },
-  { to: '/app/schedules', label: 'Schedules', icon: CalendarClock, roles: ['owner', 'hr', 'manager', 'supervisor'] },
+  { to: '/app/schedules', label: 'Schedules', icon: CalendarClock, roles: ['owner', 'hr', 'manager'] },
   { to: '/app/leave', label: 'Leave', icon: CalendarDays, roles: ['owner', 'hr', 'manager', 'supervisor', 'employee', 'auditor'] },
   { to: '/app/corrections', label: 'Corrections', icon: Wrench, roles: ['owner', 'hr', 'manager', 'supervisor', 'employee', 'auditor'] },
   { to: '/app/employees', label: 'Employees', icon: Users, roles: ['owner', 'hr', 'manager', 'supervisor'] },
-  { to: '/app/structure', label: 'Workplaces', icon: Building2, roles: ['owner', 'hr', 'manager'] },
+  { to: '/app/structure', label: 'Workplaces', icon: Building2, roles: ['owner', 'hr'] },
   { to: '/app/locations', label: 'Geofences', icon: MapPin, roles: ['owner', 'hr'] },
   { to: '/app/notifications', label: 'Notifications', icon: BellRing, roles: ['owner', 'hr', 'manager', 'supervisor', 'employee', 'auditor'] },
   { to: '/app/audit', label: 'Audit log', icon: ScrollText, roles: ['owner', 'hr', 'auditor'] },
