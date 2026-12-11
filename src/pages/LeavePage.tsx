@@ -106,10 +106,10 @@ export default function LeavePage() {
   }
 
   async function review(id: string, decision: 'approved' | 'rejected') {
-    const { error: err } = await supabase
-      .from('leave_requests')
-      .update({ status: decision, reviewed_by: (await supabase.auth.getUser()).data.user?.id, reviewed_at: new Date().toISOString() })
-      .eq('id', id)
+    const { error: err } = await supabase.rpc('api_review_leave_request', {
+      p_request_id: id,
+      p_decision: decision,
+    })
     if (err) setError(cleanErr(err))
     else await load()
   }
