@@ -17,8 +17,8 @@ interface SessionRow {
   status: string
   clock_in_verification: string
   clock_in_distance_m: number | null
-  employees: { first_name: string; last_name: string; employee_code: string }[] | null
-  work_locations: { name: string }[] | null
+  employees: { first_name: string; last_name: string; employee_code: string } | null
+  work_locations: { name: string } | null
 }
 
 function dateInTimezone(date: Date, timezone: string): string {
@@ -84,9 +84,9 @@ export default function AttendanceAdminPage() {
     const lines = rows.map((r) =>
       [
         r.shift_date,
-        r.employees?.[0] ? `${r.employees[0].first_name} ${r.employees[0].last_name}` : '',
-        r.employees?.[0]?.employee_code ?? '',
-        r.work_locations?.[0]?.name ?? '',
+        r.employees ? `${r.employees.first_name} ${r.employees.last_name}` : '',
+        r.employees?.employee_code ?? '',
+        r.work_locations?.name ?? '',
         fmtTime(r.clock_in_at),
         r.clock_out_at ? fmtTime(r.clock_out_at) : '',
         r.status,
@@ -167,10 +167,10 @@ export default function AttendanceAdminPage() {
                 {rows.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-50">
                     <td className="px-5 py-3">
-                      <p className="text-slate-900 font-medium">{r.employees?.[0] ? `${r.employees[0].first_name} ${r.employees[0].last_name}` : 'Unknown'}</p>
-                      <p className="text-xs text-slate-400">{r.employees?.[0]?.employee_code}</p>
+                      <p className="text-slate-900 font-medium">{r.employees ? `${r.employees.first_name} ${r.employees.last_name}` : 'Unknown'}</p>
+                      <p className="text-xs text-slate-400">{r.employees?.employee_code}</p>
                     </td>
-                    <td className="px-5 py-3 text-slate-600">{r.work_locations?.[0]?.name ?? '—'}</td>
+                    <td className="px-5 py-3 text-slate-600">{r.work_locations?.name ?? '—'}</td>
                     <td className="px-5 py-3 text-slate-600">{fmtTime(r.clock_in_at)}{r.late_minutes > 0 && <span className="text-amber-700 text-xs ml-1">+{r.late_minutes}m</span>}</td>
                     <td className="px-5 py-3 text-slate-600">{r.clock_out_at ? fmtTime(r.clock_out_at) : '—'}</td>
                     <td className="px-5 py-3 text-slate-600">{r.net_minutes !== null && r.net_minutes !== undefined ? fmtMinutes(r.net_minutes) : '—'}</td>
