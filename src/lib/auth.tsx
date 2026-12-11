@@ -49,58 +49,105 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true)
 
   const refresh = useCallback(async () => {
-    const { data: { user } } = await supabase.auth.getUser()
+    const { data: { user }, error: userError } = await supabase.auth.getUser()
+    if (userError) throw userError
+
     if (!user) {
       setProfile(null)
       setMemberships([])
       setActiveOrgId(null)
       return
     }
-    const [{ data: prof }, { data: mems }] = await Promise.all([
-      supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
-      supabase.from('organisation_memberships').select('id, organisation_id, role, organisations:id(name, timezone, invite_code, status)'),
+
+    const [profileResult, membershipResult] = await Promise.all([
+      supabase.from('profiles').select('id, email, full_name, is_platform_admin').eq('id', user.id).maybeSingle(),
+      supabase
+        .from('organisation_memberships')
+        .select('id, organisation_id, role, organisations(id, name, timezone, invite_code, status)'),
     ])
-    setProfile(prof ?? null)
-    setMemberships((mems as Membership[]) ?? [])
-    if (mems && mems.length > 0) {
-      setActiveOrgId((prev) => {
-        if (prev && mems.some((m) => m.organisation_id === prev)) return prev
-        return mems[0].organisation_id
-      })
-    } else {
-      setActiveOrgId(null)
-    }
+
+    if (profileResult.error) throw profileResult.error
+    if (membershipResult.error) throw membershipResult.error
+
+    setProfile(profileResult.data ?? null)
+    const nextMemberships = (membershipResult.data ?? []) as unknown as Membership[]
+    setMemberships(nextMemberships)
+
+    setActiveOrgId((previous) => {
+      if (previous && nextMemberships.some((membership) => membership.organisation_id === previous)) {
+        return previous
+      }
+      return nextMemberships[0]?.organisation_id ?? null
+    })
   }, [])
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session)
-      if (data.session) refresh()
-      else setLoading(false)
-    })
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, sess) => {
-      setSession(sess)
-      if (sess) {
-        (async () => { await refresh() })()
-      } else {
+    let mounted = true
+
+    const initialise = async () => {
+      try {
+        const { data, error } = await supabase.auth.getSession()
+        if (error) throw error
+        if (!mounted) return
+        setSession(data.session)
+        if (data.session) await refresh()
+      } catch (error) {
+        console.error('Unable to initialise authentication state:', error)
+        if (mounted) {
+          setProfile(null)
+          setMemberships([])
+          setActiveOrgId(null)
+        }
+      } finally {
+        if (mounted) setLoading(false)
+      }
+    }
+
+    void initialise()
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession)
+
+      if (!nextSession) {
         setProfile(null)
         setMemberships([])
         setActiveOrgId(null)
+        setLoading(false)
+        return
       }
-      setLoading(false)
+
+      // Defer Supabase data requests until after the auth callback releases its lock.
+      void Promise.resolve().then(async () => {
+        try {
+          await refresh()
+        } catch (error) {
+          console.error('Unable to refresh account memberships:', error)
+          setProfile(null)
+          setMemberships([])
+          setActiveOrgId(null)
+        } finally {
+          if (mounted) setLoading(false)
+        }
+      })
     })
-    return () => subscription.unsubscribe()
+
+    return () => {
+      mounted = false
+      subscription.unsubscribe()
+    }
   }, [refresh])
 
-  const activeOrg = memberships.find((m) => m.organisation_id === activeOrgId)?.organisations as Org | undefined ?? null
-  const activeRole = memberships.find((m) => m.organisation_id === activeOrgId)?.role ?? null
+  const activeMembership = memberships.find((membership) => membership.organisation_id === activeOrgId)
+  const activeOrgValue = activeMembership?.organisations
+  const activeOrg = (Array.isArray(activeOrgValue) ? activeOrgValue[0] : activeOrgValue) ?? null
+  const activeRole = activeMembership?.role ?? null
 
   const value: AuthState = {
     session,
     user: session?.user ?? null,
     profile,
     memberships,
-    activeOrg: activeOrg ?? null,
+    activeOrg,
     activeRole,
     loading,
     setActiveOrg: setActiveOrgId,
