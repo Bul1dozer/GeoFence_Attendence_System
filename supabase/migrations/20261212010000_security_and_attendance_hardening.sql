@@ -1,0 +1,859 @@
+/*
+ * Security and attendance hardening.
+ *
+ * This migration closes direct-table write paths that could bypass the
+ * attendance engine, scopes employee data to the caller or authorised roles,
+ * makes attendance operations organisation-aware, and adds audited review
+ * functions for leave and correction requests.
+ */
+
+-- ---------------------------------------------------------------------------
+-- Tighten sensitive table privileges
+-- ---------------------------------------------------------------------------
+
+drop policy if exists "Users update own profile" on public.profiles;
+create policy "Users update own profile"
+  on public.profiles for update to authenticated
+  using (auth.uid() = id)
+  with check (auth.uid() = id);
+
+revoke insert, update, delete on public.profiles from authenticated;
+grant select on public.profiles to authenticated;
+grant update (full_name) on public.profiles to authenticated;
+
+drop policy if exists "Owners create organisation" on public.organisations;
+revoke insert, delete on public.organisations from authenticated;
+grant select, update on public.organisations to authenticated;
+
+drop policy if exists "Admins delete employees" on public.employees;
+revoke delete on public.employees from authenticated;
+
+drop policy if exists "Admins update attendance_sessions" on public.attendance_sessions;
+revoke update on public.attendance_sessions from authenticated;
+grant select on public.attendance_sessions to authenticated;
+
+drop policy if exists "Approvers update leave_requests" on public.leave_requests;
+revoke update on public.leave_requests from authenticated;
+grant select, insert on public.leave_requests to authenticated;
+
+drop policy if exists "Approvers update correction_requests" on public.correction_requests;
+revoke update on public.correction_requests from authenticated;
+grant select, insert on public.correction_requests to authenticated;
+
+drop policy if exists "Members insert notifications" on public.notifications;
+revoke insert on public.notifications from authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Restrict organisation-wide employee data to authorised roles.
+-- Employees retain access to their own records.
+-- ---------------------------------------------------------------------------
+
+drop policy if exists "Members read employees" on public.employees;
+create policy "Employees read own or authorised directory"
+  on public.employees for select to authenticated
+  using (
+    user_id = auth.uid()
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+drop policy if exists "Members read schedule_assignments" on public.schedule_assignments;
+create policy "Employees read own or authorised schedules"
+  on public.schedule_assignments for select to authenticated
+  using (
+    exists (
+      select 1
+      from public.employees e
+      where e.id = schedule_assignments.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = schedule_assignments.organisation_id
+    )
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+drop policy if exists "Members read attendance_sessions" on public.attendance_sessions;
+create policy "Employees read own or authorised attendance"
+  on public.attendance_sessions for select to authenticated
+  using (
+    exists (
+      select 1 from public.employees e
+      where e.id = attendance_sessions.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = attendance_sessions.organisation_id
+    )
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+drop policy if exists "Members read attendance_events" on public.attendance_events;
+create policy "Employees read own or authorised attendance events"
+  on public.attendance_events for select to authenticated
+  using (
+    exists (
+      select 1 from public.employees e
+      where e.id = attendance_events.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = attendance_events.organisation_id
+    )
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+drop policy if exists "Members read leave_requests" on public.leave_requests;
+create policy "Employees read own or authorised leave requests"
+  on public.leave_requests for select to authenticated
+  using (
+    exists (
+      select 1 from public.employees e
+      where e.id = leave_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = leave_requests.organisation_id
+    )
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+drop policy if exists "Members read correction_requests" on public.correction_requests;
+create policy "Employees read own or authorised correction requests"
+  on public.correction_requests for select to authenticated
+  using (
+    exists (
+      select 1 from public.employees e
+      where e.id = correction_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = correction_requests.organisation_id
+    )
+    or public.has_org_role(
+      organisation_id,
+      array['owner','hr','manager','supervisor','auditor']
+    )
+  );
+
+-- A single employee may not have two simultaneously open sessions, even if
+-- two devices submit clock-in requests at almost exactly the same time.
+create unique index if not exists uq_attendance_one_open_session_per_employee
+  on public.attendance_sessions(employee_id)
+  where status = 'open';
+
+-- ---------------------------------------------------------------------------
+-- Private notification helper. It can only be called by trusted database
+-- functions; a caller cannot create notifications for another organisation.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.notify_org_user(
+  p_org uuid,
+  p_user uuid,
+  p_title text,
+  p_body text default '',
+  p_category text default 'general'
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if p_org is null or p_user is null or coalesce(trim(p_title), '') = '' then
+    raise exception 'NOTIFICATION_INVALID: required notification details are missing';
+  end if;
+
+  if not exists (
+    select 1 from public.organisation_memberships m
+    where m.organisation_id = p_org and m.user_id = p_user
+  ) then
+    raise exception 'NOTIFICATION_RECIPIENT_INVALID: recipient is not a member of this organisation';
+  end if;
+
+  insert into public.notifications (organisation_id, user_id, title, body, category)
+  values (p_org, p_user, trim(p_title), coalesce(p_body, ''), coalesce(p_category, 'general'));
+end;
+$$;
+
+revoke all on function public.notify_org_user(uuid, uuid, text, text, text)
+  from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------
+-- Organisation-aware clock-in. The active organisation is explicit so users
+-- who belong to multiple organisations cannot clock into the wrong employee
+-- record. Unsupported required verification methods fail closed.
+-- ---------------------------------------------------------------------------
+
+drop function if exists public.api_clock_in(uuid, double precision, double precision, timestamptz, text);
+drop function if exists public.api_clock_out(double precision, double precision, timestamptz);
+
+create or replace function public.api_clock_in(
+  p_organisation_id uuid,
+  p_work_location_id uuid,
+  p_lat double precision default null,
+  p_lng double precision default null,
+  p_client_at timestamptz default null,
+  p_idempotency_key text default null
+)
+returns public.attendance_sessions
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user uuid := auth.uid();
+  v_employee public.employees;
+  v_location public.work_locations;
+  v_session public.attendance_sessions;
+  v_timezone text;
+  v_now timestamptz := clock_timestamp();
+  v_shift_date date;
+  v_sched_start timestamptz := null;
+  v_sched_end timestamptz := null;
+  v_grace integer := 0;
+  v_template_id uuid := null;
+  v_distance double precision := null;
+  v_late integer := 0;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if p_organisation_id is null or p_work_location_id is null then
+    raise exception 'LOCATION_REQUIRED: choose an organisation and workplace';
+  end if;
+  if p_idempotency_key is null or length(p_idempotency_key) < 16
+     or length(p_idempotency_key) > 128 then
+    raise exception 'IDEMPOTENCY_KEY_REQUIRED: submit a valid unique request key';
+  end if;
+
+  select o.timezone into v_timezone
+  from public.organisations o
+  where o.id = p_organisation_id and o.status = 'active';
+
+  if v_timezone is null then
+    raise exception 'ORGANISATION_UNAVAILABLE: organisation not found or not active';
+  end if;
+
+  select e.* into v_employee
+  from public.employees e
+  join public.organisation_memberships m
+    on m.organisation_id = e.organisation_id and m.user_id = v_user
+  where e.user_id = v_user
+    and e.organisation_id = p_organisation_id
+    and e.status = 'active'
+  order by e.created_at desc
+  limit 1
+  for update of e;
+
+  if v_employee.id is null then
+    raise exception 'NO_EMPLOYEE_RECORD: your account is not linked to an active employee record in this organisation';
+  end if;
+
+  -- Return a prior result for an idempotent retry without adding a second event.
+  select * into v_session
+  from public.attendance_sessions
+  where organisation_id = p_organisation_id
+    and idempotency_key = p_idempotency_key;
+
+  if v_session.id is not null then
+    if v_session.employee_id <> v_employee.id then
+      raise exception 'IDEMPOTENCY_KEY_CONFLICT: request key belongs to another employee';
+    end if;
+    return v_session;
+  end if;
+
+  select * into v_location
+  from public.work_locations
+  where id = p_work_location_id
+    and organisation_id = p_organisation_id;
+
+  if v_location.id is null then
+    raise exception 'LOCATION_INVALID: workplace does not belong to this organisation';
+  end if;
+
+  if not (v_location.require_gps or v_location.require_qr
+          or v_location.require_network or v_location.require_nfc) then
+    raise exception 'VERIFICATION_POLICY_REQUIRED: configure at least one workplace verification method';
+  end if;
+
+  if v_location.require_qr or v_location.require_network or v_location.require_nfc then
+    raise exception 'VERIFICATION_METHOD_UNAVAILABLE: this workplace requires QR, network or NFC verification that is not yet connected in this web build';
+  end if;
+
+  if v_location.require_gps then
+    if p_lat is null or p_lng is null
+       or p_lat < -90 or p_lat > 90
+       or p_lng < -180 or p_lng > 180 then
+      raise exception 'GPS_REQUIRED: valid location coordinates are required';
+    end if;
+    if v_location.latitude is null or v_location.longitude is null
+       or v_location.geofence_radius_m <= 0 then
+      raise exception 'GEOFENCE_NOT_CONFIGURED: workplace coordinates and radius must be configured';
+    end if;
+
+    v_distance := 6371000 * 2 * asin(sqrt(
+      least(1, greatest(0,
+        power(sin(radians(v_location.latitude - p_lat) / 2), 2) +
+        cos(radians(p_lat)) * cos(radians(v_location.latitude)) *
+        power(sin(radians(v_location.longitude - p_lng) / 2), 2)
+      ))
+    ));
+
+    if v_distance > v_location.geofence_radius_m then
+      raise exception 'GEOFENCE_FAIL: you appear to be % m from % (limit % m)',
+        round(v_distance::numeric, 0), v_location.name, v_location.geofence_radius_m;
+    end if;
+  end if;
+
+  if exists (
+    select 1 from public.attendance_sessions s
+    where s.employee_id = v_employee.id and s.status = 'open'
+  ) then
+    raise exception 'OPEN_SESSION: you already have an active attendance session';
+  end if;
+
+  v_shift_date := (v_now at time zone v_timezone)::date;
+
+  select
+    st.id,
+    ((v_shift_date + st.start_time) at time zone v_timezone),
+    ((v_shift_date + st.end_time
+      + case when st.crosses_midnight or st.end_time <= st.start_time
+             then interval '1 day' else interval '0 day' end) at time zone v_timezone),
+    coalesce(st.grace_minutes, 0)
+  into v_template_id, v_sched_start, v_sched_end, v_grace
+  from public.schedule_assignments sa
+  join public.shift_templates st
+    on st.id = sa.shift_template_id
+   and st.organisation_id = sa.organisation_id
+  where sa.employee_id = v_employee.id
+    and sa.organisation_id = p_organisation_id
+    and sa.weekday = extract(dow from v_shift_date)::smallint
+    and sa.effective_from <= v_shift_date
+    and (sa.effective_to is null or sa.effective_to >= v_shift_date)
+  order by abs(extract(epoch from (
+    v_now - ((v_shift_date + st.start_time) at time zone v_timezone)
+  )))
+  limit 1;
+
+  if v_template_id is not null and v_sched_start is not null then
+    v_late := greatest(
+      0,
+      ceil(extract(epoch from (v_now - v_sched_start)) / 60 - v_grace)
+    )::integer;
+  end if;
+
+  insert into public.attendance_sessions (
+    organisation_id, employee_id, work_location_id, shift_template_id, shift_date,
+    scheduled_start, scheduled_end, clock_in_at, clock_in_source,
+    clock_in_lat, clock_in_lng, clock_in_distance_m, clock_in_verification,
+    late_minutes, status, idempotency_key
+  )
+  values (
+    p_organisation_id, v_employee.id, p_work_location_id, v_template_id, v_shift_date,
+    v_sched_start, v_sched_end, v_now, 'web',
+    p_lat, p_lng, v_distance,
+    case when v_distance is not null then 'gps' else 'manual' end,
+    v_late, 'open', p_idempotency_key
+  )
+  returning * into v_session;
+
+  insert into public.attendance_events (
+    organisation_id, session_id, employee_id, event_type, occurred_at, client_at, source, payload
+  )
+  values (
+    p_organisation_id, v_session.id, v_employee.id, 'clock_in', v_now, p_client_at, 'web',
+    jsonb_build_object(
+      'latitude', p_lat,
+      'longitude', p_lng,
+      'distance_m', v_distance,
+      'work_location_id', p_work_location_id,
+      'verification', v_session.clock_in_verification
+    )
+  );
+
+  return v_session;
+end;
+$$;
+
+create or replace function public.api_clock_out(
+  p_organisation_id uuid,
+  p_lat double precision default null,
+  p_lng double precision default null,
+  p_client_at timestamptz default null
+)
+returns public.attendance_sessions
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user uuid := auth.uid();
+  v_employee public.employees;
+  v_location public.work_locations;
+  v_session public.attendance_sessions;
+  v_now timestamptz := clock_timestamp();
+  v_distance double precision := null;
+  v_gross integer;
+  v_net integer;
+  v_break integer := 0;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if p_organisation_id is null then
+    raise exception 'ORGANISATION_REQUIRED: select an organisation';
+  end if;
+
+  select e.* into v_employee
+  from public.employees e
+  join public.organisation_memberships m
+    on m.organisation_id = e.organisation_id and m.user_id = v_user
+  where e.user_id = v_user
+    and e.organisation_id = p_organisation_id
+    and e.status <> 'terminated'
+  order by e.created_at desc
+  limit 1;
+
+  if v_employee.id is null then
+    raise exception 'NO_EMPLOYEE_RECORD: your account is not linked to an employee record in this organisation';
+  end if;
+
+  select * into v_session
+  from public.attendance_sessions
+  where employee_id = v_employee.id
+    and organisation_id = p_organisation_id
+    and status = 'open'
+  order by clock_in_at desc
+  limit 1
+  for update;
+
+  if v_session.id is null then
+    raise exception 'NO_OPEN_SESSION: you have no active attendance session in this organisation';
+  end if;
+
+  if v_session.work_location_id is not null then
+    select * into v_location
+    from public.work_locations
+    where id = v_session.work_location_id
+      and organisation_id = p_organisation_id;
+
+    if v_location.id is null then
+      raise exception 'LOCATION_INVALID: attendance workplace is no longer available';
+    end if;
+
+    if v_location.require_qr or v_location.require_network or v_location.require_nfc then
+      raise exception 'VERIFICATION_METHOD_UNAVAILABLE: this workplace requires a departure verification method not connected in this web build';
+    end if;
+
+    if v_location.require_gps then
+      if p_lat is null or p_lng is null
+         or p_lat < -90 or p_lat > 90
+         or p_lng < -180 or p_lng > 180 then
+        raise exception 'GPS_REQUIRED: valid location coordinates are required';
+      end if;
+      if v_location.latitude is null or v_location.longitude is null
+         or v_location.geofence_radius_m <= 0 then
+        raise exception 'GEOFENCE_NOT_CONFIGURED: workplace coordinates and radius must be configured';
+      end if;
+
+      v_distance := 6371000 * 2 * asin(sqrt(
+        least(1, greatest(0,
+          power(sin(radians(v_location.latitude - p_lat) / 2), 2) +
+          cos(radians(p_lat)) * cos(radians(v_location.latitude)) *
+          power(sin(radians(v_location.longitude - p_lng) / 2), 2)
+        ))
+      ));
+
+      if v_distance > v_location.geofence_radius_m then
+        raise exception 'GEOFENCE_FAIL: you appear to be % m from % (limit % m)',
+          round(v_distance::numeric, 0), v_location.name, v_location.geofence_radius_m;
+      end if;
+    end if;
+  end if;
+
+  v_gross := greatest(0, floor(extract(epoch from (v_now - v_session.clock_in_at)) / 60))::integer;
+
+  if v_session.shift_template_id is not null then
+    select coalesce(unpaid_break_minutes, 0)
+      into v_break
+    from public.shift_templates
+    where id = v_session.shift_template_id
+      and organisation_id = p_organisation_id;
+  end if;
+
+  v_net := greatest(0, v_gross - coalesce(v_break, 0));
+
+  update public.attendance_sessions
+  set clock_out_at = v_now,
+      clock_out_lat = p_lat,
+      clock_out_lng = p_lng,
+      clock_out_distance_m = v_distance,
+      clock_out_verification = case when v_distance is not null then 'gps' else 'manual' end,
+      gross_minutes = v_gross,
+      net_minutes = v_net,
+      status = 'complete'
+  where id = v_session.id
+  returning * into v_session;
+
+  insert into public.attendance_events (
+    organisation_id, session_id, employee_id, event_type, occurred_at, client_at, source, payload
+  )
+  values (
+    p_organisation_id, v_session.id, v_employee.id, 'clock_out', v_now, p_client_at, 'web',
+    jsonb_build_object(
+      'latitude', p_lat,
+      'longitude', p_lng,
+      'distance_m', v_distance,
+      'verification', v_session.clock_out_verification
+    )
+  );
+
+  return v_session;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Trusted leave and correction review operations. These replace direct table
+-- updates so review actions always create an audit entry and notification.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.api_review_leave_request(
+  p_request_id uuid,
+  p_decision text
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_request public.leave_requests;
+  v_user uuid := auth.uid();
+  v_employee_user uuid;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if p_decision not in ('approved', 'rejected') then
+    raise exception 'DECISION_INVALID: choose approved or rejected';
+  end if;
+
+  select * into v_request
+  from public.leave_requests
+  where id = p_request_id
+  for update;
+
+  if v_request.id is null then
+    raise exception 'NOT_FOUND: leave request not found';
+  end if;
+  if not public.has_org_role(
+    v_request.organisation_id,
+    array['owner','hr','manager','supervisor']
+  ) then
+    raise exception 'FORBIDDEN: you cannot review leave in this organisation';
+  end if;
+  if v_request.status <> 'pending' then
+    raise exception 'ALREADY_REVIEWED: this leave request has already been reviewed';
+  end if;
+
+  update public.leave_requests
+  set status = p_decision,
+      reviewed_by = v_user,
+      reviewed_at = clock_timestamp()
+  where id = p_request_id;
+
+  select user_id into v_employee_user
+  from public.employees where id = v_request.employee_id;
+
+  if v_employee_user is not null then
+    perform public.notify_org_user(
+      v_request.organisation_id,
+      v_employee_user,
+      'Leave request ' || p_decision,
+      'Your leave request from ' || v_request.start_date::text || ' to ' || v_request.end_date::text || ' was ' || p_decision || '.',
+      'leave'
+    );
+  end if;
+
+  insert into public.audit_logs (organisation_id, actor_id, action, entity, entity_id, metadata)
+  values (
+    v_request.organisation_id, v_user, 'leave.' || p_decision, 'leave_request',
+    p_request_id::text, jsonb_build_object('employee_id', v_request.employee_id)
+  );
+end;
+$$;
+
+create or replace function public.api_apply_correction(p_correction_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_corr public.correction_requests;
+  v_session public.attendance_sessions;
+  v_new_late integer := 0;
+  v_gross integer := null;
+  v_net integer := null;
+  v_grace integer := 0;
+  v_user uuid := auth.uid();
+  v_employee_user uuid;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+
+  select * into v_corr
+  from public.correction_requests
+  where id = p_correction_id
+  for update;
+
+  if v_corr.id is null then
+    raise exception 'NOT_FOUND: correction request not found';
+  end if;
+  if not public.has_org_role(
+    v_corr.organisation_id,
+    array['owner','hr','manager','supervisor']
+  ) then
+    raise exception 'FORBIDDEN: you cannot review corrections in this organisation';
+  end if;
+  if v_corr.status <> 'pending' then
+    raise exception 'ALREADY_REVIEWED: this correction request was already reviewed';
+  end if;
+
+  select * into v_session
+  from public.attendance_sessions
+  where id = v_corr.session_id
+    and organisation_id = v_corr.organisation_id
+  for update;
+
+  if v_session.id is null then
+    raise exception 'NOT_FOUND: attendance session not found';
+  end if;
+  if v_corr.new_value > clock_timestamp() + interval '5 minutes' then
+    raise exception 'CORRECTION_FUTURE: attendance corrections cannot be in the future';
+  end if;
+  if v_corr.field = 'clock_in_at' and v_session.clock_out_at is not null
+     and v_corr.new_value > v_session.clock_out_at then
+    raise exception 'CORRECTION_ORDER: clock-in cannot be later than clock-out';
+  end if;
+  if v_corr.field = 'clock_out_at' and v_corr.new_value < v_session.clock_in_at then
+    raise exception 'CORRECTION_ORDER: clock-out cannot be earlier than clock-in';
+  end if;
+
+  if v_corr.field = 'clock_in_at' then
+    update public.attendance_sessions set clock_in_at = v_corr.new_value
+    where id = v_session.id;
+  elsif v_corr.field = 'clock_out_at' then
+    update public.attendance_sessions set clock_out_at = v_corr.new_value
+    where id = v_session.id;
+  else
+    raise exception 'CORRECTION_FIELD_INVALID: unsupported attendance field';
+  end if;
+
+  select * into v_session
+  from public.attendance_sessions
+  where id = v_corr.session_id;
+
+  select coalesce(grace_minutes, 0) into v_grace
+  from public.shift_templates
+  where id = v_session.shift_template_id;
+
+  if v_session.scheduled_start is not null then
+    v_new_late := greatest(
+      0,
+      ceil(extract(epoch from (v_session.clock_in_at - v_session.scheduled_start)) / 60 - coalesce(v_grace, 0))
+    )::integer;
+  end if;
+
+  if v_session.clock_out_at is not null then
+    v_gross := greatest(
+      0,
+      floor(extract(epoch from (v_session.clock_out_at - v_session.clock_in_at)) / 60)
+    )::integer;
+    select greatest(0, v_gross - coalesce(unpaid_break_minutes, 0))
+      into v_net
+    from public.shift_templates
+    where id = v_session.shift_template_id;
+    v_net := coalesce(v_net, v_gross);
+  end if;
+
+  update public.attendance_sessions
+  set late_minutes = v_new_late,
+      gross_minutes = v_gross,
+      net_minutes = v_net,
+      status = case when v_session.clock_out_at is null then 'open' else 'complete' end
+  where id = v_session.id;
+
+  update public.correction_requests
+  set status = 'approved', reviewed_by = v_user, reviewed_at = clock_timestamp()
+  where id = p_correction_id;
+
+  insert into public.attendance_events (
+    organisation_id, session_id, employee_id, event_type, occurred_at, client_at, source, payload
+  )
+  values (
+    v_session.organisation_id, v_session.id, v_session.employee_id,
+    'correction_applied', clock_timestamp(), null, 'web',
+    jsonb_build_object(
+      'correction_id', p_correction_id,
+      'field', v_corr.field,
+      'previous_value', case when v_corr.field = 'clock_in_at'
+        then v_session.clock_in_at else v_session.clock_out_at end,
+      'new_value', v_corr.new_value,
+      'reason', v_corr.reason
+    )
+  );
+
+  select user_id into v_employee_user
+  from public.employees where id = v_session.employee_id;
+
+  if v_employee_user is not null then
+    perform public.notify_org_user(
+      v_session.organisation_id,
+      v_employee_user,
+      'Attendance correction approved',
+      'Your requested attendance correction has been approved.',
+      'attendance'
+    );
+  end if;
+
+  insert into public.audit_logs (organisation_id, actor_id, action, entity, entity_id, metadata)
+  values (
+    v_session.organisation_id, v_user, 'correction.approved', 'attendance_session',
+    v_session.id::text, jsonb_build_object(
+      'correction_id', p_correction_id,
+      'field', v_corr.field,
+      'new_value', v_corr.new_value,
+      'reason', v_corr.reason
+    )
+  );
+end;
+$$;
+
+create or replace function public.api_reject_correction(p_correction_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_corr public.correction_requests;
+  v_user uuid := auth.uid();
+  v_employee_user uuid;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+
+  select * into v_corr
+  from public.correction_requests
+  where id = p_correction_id
+  for update;
+
+  if v_corr.id is null then
+    raise exception 'NOT_FOUND: correction request not found';
+  end if;
+  if not public.has_org_role(
+    v_corr.organisation_id,
+    array['owner','hr','manager','supervisor']
+  ) then
+    raise exception 'FORBIDDEN: you cannot review corrections in this organisation';
+  end if;
+  if v_corr.status <> 'pending' then
+    raise exception 'ALREADY_REVIEWED: this correction request was already reviewed';
+  end if;
+
+  update public.correction_requests
+  set status = 'rejected', reviewed_by = v_user, reviewed_at = clock_timestamp()
+  where id = p_correction_id;
+
+  select user_id into v_employee_user
+  from public.employees where id = v_corr.employee_id;
+
+  if v_employee_user is not null then
+    perform public.notify_org_user(
+      v_corr.organisation_id,
+      v_employee_user,
+      'Attendance correction rejected',
+      'Your requested attendance correction was not approved.',
+      'attendance'
+    );
+  end if;
+
+  insert into public.audit_logs (organisation_id, actor_id, action, entity, entity_id, metadata)
+  values (
+    v_corr.organisation_id, v_user, 'correction.rejected', 'correction_request',
+    p_correction_id::text, jsonb_build_object('reason', v_corr.reason)
+  );
+end;
+$$;
+
+-- Audit RPC may only append to an organisation the caller belongs to.
+create or replace function public.api_audit(
+  p_org uuid,
+  p_action text,
+  p_entity text,
+  p_entity_id text default null,
+  p_metadata jsonb default '{}'::jsonb
+)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if auth.uid() is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if not exists (
+    select 1 from public.organisation_memberships m
+    where m.organisation_id = p_org and m.user_id = auth.uid()
+  ) then
+    raise exception 'FORBIDDEN: you are not a member of this organisation';
+  end if;
+  if coalesce(trim(p_action), '') = '' or coalesce(trim(p_entity), '') = '' then
+    raise exception 'AUDIT_INVALID: action and entity are required';
+  end if;
+
+  insert into public.audit_logs (
+    organisation_id, actor_id, action, entity, entity_id, metadata
+  )
+  values (
+    p_org, auth.uid(), left(trim(p_action), 120), left(trim(p_entity), 120),
+    p_entity_id, coalesce(p_metadata, '{}'::jsonb)
+  );
+end;
+$$;
+
+revoke execute on function public.api_clock_in(uuid, uuid, double precision, double precision, timestamptz, text)
+  from public, anon;
+revoke execute on function public.api_clock_out(uuid, double precision, double precision, timestamptz)
+  from public, anon;
+revoke execute on function public.api_apply_correction(uuid)
+  from public, anon;
+revoke execute on function public.api_reject_correction(uuid)
+  from public, anon;
+revoke execute on function public.api_review_leave_request(uuid, text)
+  from public, anon;
+revoke execute on function public.api_audit(uuid, text, text, text, jsonb)
+  from public, anon;
+
+grant execute on function public.api_clock_in(uuid, uuid, double precision, double precision, timestamptz, text)
+  to authenticated;
+grant execute on function public.api_clock_out(uuid, double precision, double precision, timestamptz)
+  to authenticated;
+grant execute on function public.api_apply_correction(uuid)
+  to authenticated;
+grant execute on function public.api_reject_correction(uuid)
+  to authenticated;
+grant execute on function public.api_review_leave_request(uuid, text)
+  to authenticated;
+grant execute on function public.api_audit(uuid, text, text, text, jsonb)
+  to authenticated;
