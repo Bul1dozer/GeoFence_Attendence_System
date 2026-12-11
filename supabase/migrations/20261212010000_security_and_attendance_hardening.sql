@@ -1044,3 +1044,137 @@ create policy "Employees create own correction_requests"
         and s.organisation_id = correction_requests.organisation_id
     )
   );
+
+
+-- ---------------------------------------------------------------------------
+-- Organisation invite onboarding: link a pre-created employee row by email
+-- instead of creating a duplicate employee profile when the invitee signs up.
+-- ---------------------------------------------------------------------------
+
+create or replace function public.api_join_organisation(p_code text)
+returns public.organisations
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user uuid := auth.uid();
+  v_org public.organisations;
+  v_profile public.profiles;
+  v_role text;
+  v_employee_id uuid;
+  v_match_count integer := 0;
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if coalesce(trim(p_code), '') = '' then
+    raise exception 'CODE_REQUIRED: enter an organisation invite code';
+  end if;
+
+  select * into v_org
+  from public.organisations
+  where invite_code = upper(trim(p_code))
+    and status = 'active';
+
+  if v_org.id is null then
+    raise exception 'CODE_INVALID: no active organisation matches this invite code';
+  end if;
+
+  insert into public.organisation_memberships (organisation_id, user_id, role)
+  values (v_org.id, v_user, 'employee')
+  on conflict (organisation_id, user_id) do nothing;
+
+  select role into v_role
+  from public.organisation_memberships
+  where organisation_id = v_org.id and user_id = v_user;
+
+  if v_role <> 'employee' then
+    return v_org;
+  end if;
+
+  if exists (
+    select 1 from public.employees
+    where organisation_id = v_org.id and user_id = v_user
+  ) then
+    return v_org;
+  end if;
+
+  select * into v_profile
+  from public.profiles
+  where id = v_user;
+
+  if v_profile.id is null or coalesce(trim(v_profile.email), '') = '' then
+    raise exception 'PROFILE_REQUIRED: complete your account profile before joining';
+  end if;
+
+  -- Serialise attempts to claim the same pre-created employee by email.
+  perform pg_advisory_xact_lock(
+    hashtextextended(v_org.id::text || ':' || lower(v_profile.email), 0)
+  );
+
+  select count(*)::integer into v_match_count
+  from public.employees
+  where organisation_id = v_org.id
+    and lower(email) = lower(v_profile.email)
+    and user_id is null
+    and status = 'active';
+
+  if v_match_count > 1 then
+    raise exception 'EMPLOYEE_EMAIL_AMBIGUOUS: more than one unclaimed employee record uses this email. Ask HR to resolve the duplicates';
+  end if;
+
+  if v_match_count = 1 then
+    select id into v_employee_id
+    from public.employees
+    where organisation_id = v_org.id
+      and lower(email) = lower(v_profile.email)
+      and user_id is null
+      and status = 'active'
+    limit 1
+    for update;
+
+    update public.employees
+    set user_id = v_user
+    where id = v_employee_id;
+  else
+    if exists (
+      select 1 from public.employees
+      where organisation_id = v_org.id
+        and lower(email) = lower(v_profile.email)
+        and user_id is not null
+        and user_id <> v_user
+    ) then
+      raise exception 'EMPLOYEE_EMAIL_ALREADY_LINKED: this email is already linked to another employee account. Contact HR';
+    end if;
+
+    insert into public.employees (
+      organisation_id, user_id, employee_code, first_name, last_name, email, status
+    )
+    values (
+      v_org.id,
+      v_user,
+      'EMP-' || upper(substr(md5(v_user::text || clock_timestamp()::text), 1, 6)),
+      coalesce(nullif(split_part(v_profile.full_name, ' ', 1), ''), 'New'),
+      coalesce(nullif(substr(v_profile.full_name, position(' ' in v_profile.full_name) + 1), ''), 'Employee'),
+      v_profile.email,
+      'active'
+    )
+    returning id into v_employee_id;
+  end if;
+
+  insert into public.audit_logs (
+    organisation_id, actor_id, action, entity, entity_id, metadata
+  )
+  values (
+    v_org.id, v_user, 'organisation.joined', 'employee',
+    v_employee_id::text,
+    jsonb_build_object('via', 'invite_code', 'existing_employee_linked', v_match_count = 1)
+  );
+
+  return v_org;
+end;
+$$;
+
+revoke execute on function public.api_join_organisation(text) from public, anon;
+grant execute on function public.api_join_organisation(text) to authenticated;
