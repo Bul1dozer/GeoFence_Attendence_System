@@ -540,7 +540,7 @@ begin
   if v_user is null then
     raise exception 'UNAUTHENTICATED: sign in first';
   end if;
-  if p_decision not in ('approved', 'rejected') then
+  if p_decision is null or p_decision not in ('approved', 'rejected') then
     raise exception 'DECISION_INVALID: choose approved or rejected';
   end if;
 
@@ -604,6 +604,7 @@ declare
   v_grace integer := 0;
   v_user uuid := auth.uid();
   v_employee_user uuid;
+  v_original_value timestamptz;
 begin
   if v_user is null then
     raise exception 'UNAUTHENTICATED: sign in first';
@@ -636,6 +637,12 @@ begin
   if v_session.id is null then
     raise exception 'NOT_FOUND: attendance session not found';
   end if;
+  if v_corr.field = 'clock_in_at' then
+    v_original_value := v_session.clock_in_at;
+  else
+    v_original_value := v_session.clock_out_at;
+  end if;
+
   if v_corr.new_value > clock_timestamp() + interval '5 minutes' then
     raise exception 'CORRECTION_FUTURE: attendance corrections cannot be in the future';
   end if;
@@ -704,8 +711,7 @@ begin
     jsonb_build_object(
       'correction_id', p_correction_id,
       'field', v_corr.field,
-      'previous_value', case when v_corr.field = 'clock_in_at'
-        then v_session.clock_in_at else v_session.clock_out_at end,
+      'previous_value', v_original_value,
       'new_value', v_corr.new_value,
       'reason', v_corr.reason
     )
@@ -812,11 +818,8 @@ begin
   if auth.uid() is null then
     raise exception 'UNAUTHENTICATED: sign in first';
   end if;
-  if not exists (
-    select 1 from public.organisation_memberships m
-    where m.organisation_id = p_org and m.user_id = auth.uid()
-  ) then
-    raise exception 'FORBIDDEN: you are not a member of this organisation';
+  if not public.has_org_role(p_org, array['owner','hr','manager','supervisor']) then
+    raise exception 'FORBIDDEN: only authorised managers can append audit entries';
   end if;
   if coalesce(trim(p_action), '') = '' or coalesce(trim(p_entity), '') = '' then
     raise exception 'AUDIT_INVALID: action and entity are required';
@@ -857,3 +860,38 @@ grant execute on function public.api_review_leave_request(uuid, text)
   to authenticated;
 grant execute on function public.api_audit(uuid, text, text, text, jsonb)
   to authenticated;
+
+
+-- Ensure employees can only create leave/correction requests for their own
+-- employee record and within that exact organisation.
+drop policy if exists "Employees create own leave_requests" on public.leave_requests;
+create policy "Employees create own leave_requests"
+  on public.leave_requests for insert to authenticated
+  with check (
+    organisation_id in (select public.my_org_ids())
+    and exists (
+      select 1 from public.employees e
+      where e.id = leave_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = leave_requests.organisation_id
+    )
+  );
+
+drop policy if exists "Employees create own correction_requests" on public.correction_requests;
+create policy "Employees create own correction_requests"
+  on public.correction_requests for insert to authenticated
+  with check (
+    organisation_id in (select public.my_org_ids())
+    and exists (
+      select 1 from public.employees e
+      where e.id = correction_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = correction_requests.organisation_id
+    )
+    and exists (
+      select 1 from public.attendance_sessions s
+      where s.id = correction_requests.session_id
+        and s.employee_id = correction_requests.employee_id
+        and s.organisation_id = correction_requests.organisation_id
+    )
+  );
