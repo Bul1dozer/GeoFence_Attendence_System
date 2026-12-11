@@ -4,86 +4,109 @@ A multi-organisation staff attendance web application built with React, TypeScri
 
 ## Current implementation
 
-The repository currently contains the responsive web application and Supabase database migrations. The browser application supports:
+The repository contains a responsive web application and Supabase database migrations for:
 
 - Supabase authentication and organisation onboarding.
 - Multi-organisation memberships and role-aware navigation.
 - Employee, department, branch and workplace administration.
-- Weekly schedule assignments and shift templates.
+- Weekly shift templates and employee schedule assignments.
 - Manual clock-in and clock-out.
 - Server-side GPS geofence validation.
-- Attendance sessions, punctuality and worked-time calculations.
-- Leave requests and manager review.
+- Attendance sessions, punctuality classification and worked-time calculations.
+- Leave requests and review.
 - Attendance correction requests and review.
 - Attendance monitoring, CSV export, notifications and audit views.
 
-The current web build does **not** yet provide a native Android/iOS client, live Wi-Fi gateway verification, dynamic QR challenge verification or NFC verification. Workplace policies requiring QR, network or NFC are deliberately rejected by the attendance database functions until those integrations are connected. Do not enable an unavailable method for a live workplace.
+The current web build does not yet include a native Android/iOS application, a live workplace Wi-Fi gateway, dynamic QR challenge verification or NFC verification. If a workplace requires QR, network or NFC, the database attendance functions reject the attendance action until the relevant integration is deployed. Do not enable an unavailable method at a live workplace.
 
 ## Requirements
 
-- Node.js 22 LTS (or a compatible current Node.js release supported by Vite 7).
+- Node.js 22 LTS (22.12 or newer recommended).
 - npm.
-- A Supabase project for hosted development, or the Supabase CLI and Docker for local Supabase development.
+- A Supabase project for hosted development, **or** the Supabase CLI and Docker for local Supabase development.
 
-## Run the web application locally
+## 1. Get the code and install dependencies
 
-1. Clone the repository:
+```bash
+git clone https://github.com/Bul1dozer/GeoFence_Attendence_System.git
+cd GeoFence_Attendence_System
+npm ci
+```
 
-   ```bash
-   git clone https://github.com/Bul1dozer/GeoFence_Attendence_System.git
-   cd GeoFence_Attendence_System
-   ```
+## 2. Configure Supabase
 
-2. Install dependencies:
+Create a local environment file:
 
-   ```bash
-   npm ci
-   ```
+```bash
+cp .env.example .env.local
+```
 
-3. Create your local environment file:
+Edit `.env.local` and set the Supabase **Project URL** and **anon/public key**. These are available in Supabase → Project Settings → API.
 
-   ```bash
-   cp .env.example .env.local
-   ```
+```dotenv
+VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
+```
 
-4. Open `.env.local` and provide the **Project URL** and **anon/public key** from Supabase → Project Settings → API.
+Only use the anon/public key in the browser. Never put a `service_role` key in a `VITE_*` variable; Vite exposes those values to every application user.
 
-   ```dotenv
-   VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
-   VITE_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
-   ```
+### Option A — Use an existing hosted Supabase project
 
-   Never place a Supabase `service_role` key in a `VITE_*` variable. Vite exposes those values to the browser.
+If the project is already connected to the Bolt/Supabase database that contains your organisation data:
 
-5. Apply the database migrations to a new/local Supabase database:
+1. Confirm that `.env.local` points to that exact project.
+2. Back up the database before changing its schema.
+3. Install/use the Supabase CLI and authenticate.
+4. Link the local project and inspect migration history.
 
-   ```bash
-   npx supabase start
-   npx supabase db reset
-   ```
+```bash
+npx supabase login
+npx supabase link --project-ref YOUR_PROJECT_REF
+npx supabase migration list
+```
 
-   For a hosted Supabase project, first take a database backup, link the project, inspect migration status and then apply reviewed migrations:
+Review the migration list before applying anything. The initial migrations may already have been applied by the Bolt environment without being recorded in the local Supabase CLI migration history. Reconcile that history with the actual remote database first. Do not blindly push migrations into a database with existing data.
 
-   ```bash
-   npx supabase login
-   npx supabase link --project-ref YOUR_PROJECT_REF
-   npx supabase migration list
-   npx supabase db push
-   ```
+Once the migration history is aligned and the SQL has been reviewed, apply pending migrations:
 
-   Do not run `db reset` against a hosted/production project. If the earlier Bolt environment already applied some migrations outside the CLI migration history, reconcile the migration history before using `db push`.
+```bash
+npx supabase db push
+```
 
-6. Start the development server:
+Do **not** run `supabase db reset` against a hosted or production project.
 
-   ```bash
-   npm run dev
-   ```
+### Option B — Run a disposable local Supabase stack
 
-   Open the URL printed by Vite (normally http://localhost:5173).
+This is suitable for a fresh local development database. Docker must be running.
 
-## Validation commands
+```bash
+npx supabase start
+npx supabase status
+```
 
-Run these before committing:
+Copy the local API URL and anon key printed by the status command into `.env.local`. Then apply all repository migrations to the local database:
+
+```bash
+npx supabase db reset
+```
+
+This reset destroys and recreates the local Supabase database. Use it only for the disposable local stack, never for the hosted database.
+
+## 3. Start the web application
+
+```bash
+npm run dev
+```
+
+Open the local URL printed by Vite, normally:
+
+http://localhost:5173
+
+GPS access works on localhost in modern browsers. A deployed application must use HTTPS for browser geolocation.
+
+## 4. Validate the application
+
+Run these checks before committing or deploying:
 
 ```bash
 npm run typecheck
@@ -91,23 +114,23 @@ npm run lint
 npm run build
 ```
 
-The GitHub Actions workflow runs the same checks on pushes and pull requests.
+GitHub Actions is configured to run the same checks on pushes and pull requests.
 
-## Supabase configuration
+## Database changes
 
-Database changes live in `supabase/migrations/`. Migrations are forward-only in normal development. Add a new timestamped migration for schema or policy changes; do not edit a migration that has already been applied to a shared database.
+Database changes live in `supabase/migrations/`. Treat migrations as forward-only once they have been applied to a shared database. Add a new timestamped migration for each subsequent change instead of editing an already-applied migration.
 
-The security-hardening migration scopes attendance RPCs to an explicit organisation, closes direct table-write paths for attendance and review workflows, restricts employee records to the employee or authorised roles, and fails closed when a workplace requires a verification method not connected to the web client.
+The security-hardening migration scopes clock-in/out operations to the explicitly selected organisation, uses the organisation's time zone, blocks unscheduled-day clock-ins, distinguishes early/on-time/late arrival, removes direct client-side update paths for attendance and review operations, tightens tenant matching, and fails closed when an unsupported verification method is required.
 
-## Important operational notes
+## Security and operational notes
 
-- GPS access requires HTTPS in deployed environments (localhost is normally treated as a secure context).
-- GPS coordinates are evidence, not infallible proof of physical presence; device spoofing remains a threat.
-- A browser cannot reliably prove Wi-Fi association. A trusted workplace gateway integration is required.
-- QR and NFC support require their own challenge lifecycle, token validation and device/hardware integration.
-- Use a private repository for proprietary business logic. Review commits for secrets before pushing.
-- Do not use real employee data until access policies, backups, retention, and applicable employment/privacy requirements have been reviewed.
+- GPS is evidence, not infallible proof of physical presence; device location spoofing remains possible.
+- A browser cannot reliably prove Wi-Fi association. A trusted workplace gateway is required for network verification.
+- QR and NFC require dedicated challenge/token validation and device or reader integration.
+- The repository is currently public. Make it private in GitHub Settings if the source is proprietary or not intended for public distribution.
+- Review commits for secrets before pushing.
+- Do not use real employee data until access policies, backups, retention and applicable employment/privacy obligations have been reviewed.
 
 ## Known scope boundaries
 
-This repository is the web/Supabase implementation. A production native mobile app, network gateway agent, dynamic QR station client, NFC adapter, external email/push provider activation and full deployment automation remain separate deliverables. These must be implemented and tested rather than represented by configuration flags alone.
+This is the web/Supabase implementation. Native mobile applications, workplace network gateway software, dynamic QR station client, NFC adapters, external email/push provider activation, advanced offline synchronisation and production deployment automation still require implementation and testing. They must not be represented as live merely because configuration fields exist.
