@@ -1061,7 +1061,6 @@ declare
   v_user uuid := auth.uid();
   v_org public.organisations;
   v_profile public.profiles;
-  v_role text;
   v_employee_id uuid;
   v_match_count integer := 0;
 begin
@@ -1084,14 +1083,6 @@ begin
   insert into public.organisation_memberships (organisation_id, user_id, role)
   values (v_org.id, v_user, 'employee')
   on conflict (organisation_id, user_id) do nothing;
-
-  select role into v_role
-  from public.organisation_memberships
-  where organisation_id = v_org.id and user_id = v_user;
-
-  if v_role <> 'employee' then
-    return v_org;
-  end if;
 
   if exists (
     select 1 from public.employees
