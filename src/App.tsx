@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
-import { AuthProvider, useAuth } from '@/lib/auth'
+import { AuthProvider, useAuth, type Role } from '@/lib/auth'
 import AppLayout from '@/components/AppLayout'
 import AuthPage from '@/pages/AuthPage'
 import OnboardingPage from '@/pages/OnboardingPage'
@@ -23,6 +23,12 @@ function Gate({ children }: { children: React.ReactNode }) {
   return <>{children}</>
 }
 
+function RequireRoles({ children, allowed }: { children: React.ReactNode; allowed: Role[] }) {
+  const { activeRole } = useAuth()
+  if (!activeRole || !allowed.includes(activeRole)) return <Navigate to="/app" replace />
+  return <>{children}</>
+}
+
 function App() {
   return (
     <AuthProvider>
@@ -31,15 +37,15 @@ function App() {
           <Route path="/auth" element={<AuthPage />} />
           <Route path="/app" element={<Gate><AppLayout /></Gate>}>
             <Route index element={<MyDayPage />} />
-            <Route path="attendance" element={<AttendanceAdminPage />} />
-            <Route path="schedules" element={<SchedulesPage />} />
-            <Route path="leave" element={<LeavePage />} />
-            <Route path="corrections" element={<CorrectionsPage />} />
-            <Route path="employees" element={<EmployeesPage />} />
-            <Route path="structure" element={<StructurePage />} />
-            <Route path="locations" element={<LocationsPage />} />
-            <Route path="notifications" element={<NotificationsPage />} />
-            <Route path="audit" element={<AuditPage />} />
+            <Route path="attendance" element={<RequireRoles allowed={['owner','hr','manager','supervisor','auditor']}><AttendanceAdminPage /></RequireRoles>} />
+            <Route path="schedules" element={<RequireRoles allowed={['owner','hr','manager']}><SchedulesPage /></RequireRoles>} />
+            <Route path="leave" element={<RequireRoles allowed={['owner','hr','manager','supervisor','employee','auditor']}><LeavePage /></RequireRoles>} />
+            <Route path="corrections" element={<RequireRoles allowed={['owner','hr','manager','supervisor','employee','auditor']}><CorrectionsPage /></RequireRoles>} />
+            <Route path="employees" element={<RequireRoles allowed={['owner','hr','manager','supervisor']}><EmployeesPage /></RequireRoles>} />
+            <Route path="structure" element={<RequireRoles allowed={['owner','hr']}><StructurePage /></RequireRoles>} />
+            <Route path="locations" element={<RequireRoles allowed={['owner','hr']}><LocationsPage /></RequireRoles>} />
+            <Route path="notifications" element={<RequireRoles allowed={['owner','hr','manager','supervisor','employee','auditor']}><NotificationsPage /></RequireRoles>} />
+            <Route path="audit" element={<RequireRoles allowed={['owner','hr','auditor']}><AuditPage /></RequireRoles>} />
           </Route>
           <Route path="*" element={<Navigate to="/app" replace />} />
         </Routes>

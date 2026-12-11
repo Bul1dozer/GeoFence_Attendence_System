@@ -81,12 +81,14 @@ export default function LeavePage() {
     if (!activeOrg || !myEmployeeId) return
     setBusy(true)
     setModalError(null)
-    const days = daysBetween(form.start_date, form.end_date)
-    if (days <= 0) {
-      setModalError('End date must be on or after start date (working days counted, weekends excluded)')
+    if (!form.start_date || !form.end_date || form.end_date < form.start_date) {
+      setModalError('End date must be on or after start date')
       setBusy(false)
       return
     }
+    // This client estimate is informational. The database trigger calculates
+    // the authoritative number of days using the employee's assigned schedule.
+    const days = daysBetween(form.start_date, form.end_date)
     const { error: err } = await supabase.from('leave_requests').insert({
       organisation_id: activeOrg.id,
       employee_id: myEmployeeId,
@@ -106,10 +108,10 @@ export default function LeavePage() {
   }
 
   async function review(id: string, decision: 'approved' | 'rejected') {
-    const { error: err } = await supabase
-      .from('leave_requests')
-      .update({ status: decision, reviewed_by: (await supabase.auth.getUser()).data.user?.id, reviewed_at: new Date().toISOString() })
-      .eq('id', id)
+    const { error: err } = await supabase.rpc('api_review_leave_request', {
+      p_request_id: id,
+      p_decision: decision,
+    })
     if (err) setError(cleanErr(err))
     else await load()
   }
@@ -229,7 +231,7 @@ export default function LeavePage() {
             <Label htmlFor="rs">Reason</Label>
             <Textarea id="rs" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} rows={3} placeholder="Optional details for your reviewer" />
           </div>
-          <p className="text-xs text-slate-400">Working days are counted automatically; weekends are excluded.</p>
+          <p className="text-xs text-slate-400">The server calculates the requested days from your assigned working schedule. If no schedule is assigned, weekdays are used as the fallback.</p>
           <ErrorMsg>{modalError}</ErrorMsg>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>

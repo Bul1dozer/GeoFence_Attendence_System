@@ -30,7 +30,8 @@ const emptyForm = {
 }
 
 export default function EmployeesPage() {
-  const { activeOrg } = useAuth()
+  const { activeOrg, activeRole } = useAuth()
+  const canManageEmployees = activeRole === 'owner' || activeRole === 'hr'
   const [rows, setRows] = useState<Employee[]>([])
   const [depts, setDepts] = useState<Dept[]>([])
   const [branches, setBranches] = useState<Branch[]>([])
@@ -136,7 +137,7 @@ export default function EmployeesPage() {
           <h1 className="text-xl font-semibold text-slate-900">Employees</h1>
           <p className="text-sm text-slate-500 mt-0.5">{rows.length} staff record(s)</p>
         </div>
-        <Button onClick={openAdd}>Add employee</Button>
+        {canManageEmployees && <Button onClick={openAdd}>Add employee</Button>}
       </div>
 
       <ErrorMsg>{error}</ErrorMsg>
@@ -166,7 +167,7 @@ export default function EmployeesPage() {
                   <th className="px-5 py-2.5 font-medium">Type</th>
                   <th className="px-5 py-2.5 font-medium">Employed</th>
                   <th className="px-5 py-2.5 font-medium">Status</th>
-                  <th className="px-5 py-2.5 font-medium text-right">Actions</th>
+                  <th className="px-5 py-2.5 font-medium text-right">{canManageEmployees ? 'Actions' : 'Access'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -188,10 +189,16 @@ export default function EmployeesPage() {
                         : <Badge tone="warning">On leave</Badge>}
                     </td>
                     <td className="px-5 py-3 text-right space-x-2">
-                      <Button size="sm" variant="secondary" onClick={() => openEdit(e)}>Edit</Button>
-                      <Button size="sm" variant="ghost" onClick={() => toggleStatus(e)}>
-                        {e.status === 'active' ? 'Suspend' : 'Reactivate'}
-                      </Button>
+                      {canManageEmployees ? (
+                        <>
+                          <Button size="sm" variant="secondary" onClick={() => openEdit(e)}>Edit</Button>
+                          <Button size="sm" variant="ghost" onClick={() => toggleStatus(e)}>
+                            {e.status === 'active' ? 'Suspend' : 'Reactivate'}
+                          </Button>
+                        </>
+                      ) : (
+                        <span className="text-xs text-slate-400">Read only</span>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -27,7 +27,8 @@ interface Assignment {
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 
 export default function SchedulesPage() {
-  const { activeOrg } = useAuth()
+  const { activeOrg, activeRole } = useAuth()
+  const canManageShiftTemplates = activeRole === 'owner' || activeRole === 'hr'
   const [templates, setTemplates] = useState<ShiftTemplate[]>([])
   const [assignments, setAssignments] = useState<Assignment[]>([])
   const [employees, setEmployees] = useState<{ id: string; first_name: string; last_name: string }[]>([])
@@ -123,7 +124,7 @@ export default function SchedulesPage() {
         <CardHeader
           title="Shift templates"
           subtitle="Reusable shift definitions with grace period and unpaid break"
-          action={<Button size="sm" onClick={() => { setShiftForm({ name: '', start_time: '08:00', end_time: '17:00', grace_minutes: '10', unpaid_break_minutes: '60' }); setModalError(null); setShiftModal(true) }}>Add shift</Button>}
+          action={canManageShiftTemplates ? <Button size="sm" onClick={() => { setShiftForm({ name: '', start_time: '08:00', end_time: '17:00', grace_minutes: '10', unpaid_break_minutes: '60' }); setModalError(null); setShiftModal(true) }}>Add shift</Button> : null}
         />
         {loading ? <Spinner /> : templates.length === 0 ? (
           <EmptyState title="No shift templates" hint="Create one, e.g. 'Morning shift 08:00–16:00'." />

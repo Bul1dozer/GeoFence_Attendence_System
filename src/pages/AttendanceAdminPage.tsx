@@ -11,13 +11,25 @@ interface SessionRow {
   clock_in_at: string
   clock_out_at: string | null
   late_minutes: number
+  arrival_status: 'early' | 'on_time' | 'late' | 'unscheduled'
   gross_minutes: number | null
   net_minutes: number | null
   status: string
   clock_in_verification: string
   clock_in_distance_m: number | null
-  employees: { first_name: string; last_name: string; employee_code: string }[] | null
-  work_locations: { name: string }[] | null
+  employees: { first_name: string; last_name: string; employee_code: string } | null
+  work_locations: { name: string } | null
+}
+
+function dateInTimezone(date: Date, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}`
 }
 
 export default function AttendanceAdminPage() {
@@ -28,7 +40,7 @@ export default function AttendanceAdminPage() {
   const [dateFrom, setDateFrom] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
 
-  const today = new Date().toISOString().slice(0, 10)
+  const today = dateInTimezone(new Date(), activeOrg?.timezone || 'UTC')
 
   useEffect(() => {
     if (!dateFrom) setDateFrom(today)
@@ -41,7 +53,7 @@ export default function AttendanceAdminPage() {
     try {
       let q = supabase
         .from('attendance_sessions')
-        .select('id, shift_date, clock_in_at, clock_out_at, late_minutes, gross_minutes, net_minutes, status, clock_in_verification, clock_in_distance_m, employees(first_name, last_name, employee_code), work_locations(name)')
+        .select('id, shift_date, clock_in_at, clock_out_at, late_minutes, arrival_status, gross_minutes, net_minutes, status, clock_in_verification, clock_in_distance_m, employees(first_name, last_name, employee_code), work_locations(name)')
         .eq('organisation_id', activeOrg.id)
         .order('clock_in_at', { ascending: false })
         .limit(200)
@@ -72,9 +84,9 @@ export default function AttendanceAdminPage() {
     const lines = rows.map((r) =>
       [
         r.shift_date,
-        r.employees?.[0] ? `${r.employees[0].first_name} ${r.employees[0].last_name}` : '',
-        r.employees?.[0]?.employee_code ?? '',
-        r.work_locations?.[0]?.name ?? '',
+        r.employees ? `${r.employees.first_name} ${r.employees.last_name}` : '',
+        r.employees?.employee_code ?? '',
+        r.work_locations?.name ?? '',
         fmtTime(r.clock_in_at),
         r.clock_out_at ? fmtTime(r.clock_out_at) : '',
         r.status,
@@ -155,10 +167,10 @@ export default function AttendanceAdminPage() {
                 {rows.map((r) => (
                   <tr key={r.id} className="hover:bg-slate-50">
                     <td className="px-5 py-3">
-                      <p className="text-slate-900 font-medium">{r.employees?.[0] ? `${r.employees[0].first_name} ${r.employees[0].last_name}` : 'Unknown'}</p>
-                      <p className="text-xs text-slate-400">{r.employees?.[0]?.employee_code}</p>
+                      <p className="text-slate-900 font-medium">{r.employees ? `${r.employees.first_name} ${r.employees.last_name}` : 'Unknown'}</p>
+                      <p className="text-xs text-slate-400">{r.employees?.employee_code}</p>
                     </td>
-                    <td className="px-5 py-3 text-slate-600">{r.work_locations?.[0]?.name ?? '—'}</td>
+                    <td className="px-5 py-3 text-slate-600">{r.work_locations?.name ?? '—'}</td>
                     <td className="px-5 py-3 text-slate-600">{fmtTime(r.clock_in_at)}{r.late_minutes > 0 && <span className="text-amber-700 text-xs ml-1">+{r.late_minutes}m</span>}</td>
                     <td className="px-5 py-3 text-slate-600">{r.clock_out_at ? fmtTime(r.clock_out_at) : '—'}</td>
                     <td className="px-5 py-3 text-slate-600">{r.net_minutes !== null && r.net_minutes !== undefined ? fmtMinutes(r.net_minutes) : '—'}</td>
@@ -171,7 +183,7 @@ export default function AttendanceAdminPage() {
                     </td>
                     <td className="px-5 py-3">
                       {r.status === 'open' && <Badge tone="info">On duty</Badge>}
-                      {r.status === 'complete' && <Badge tone="success">Complete</Badge>}
+                      {r.status === 'complete' && <Badge tone="success">{r.arrival_status === 'early' ? 'Complete · Early' : r.arrival_status === 'late' ? `Complete · Late ${r.late_minutes}m` : 'Complete · On time'}</Badge>}
                       {r.status === 'incomplete' && <Badge tone="warning">Incomplete</Badge>}
                       {r.status === 'pending_correction' && <Badge tone="danger">Pending correction</Badge>}
                     </td>

@@ -93,10 +93,9 @@ export default function CorrectionsPage() {
   }
 
   async function reject(c: Correction) {
-    const { error: err } = await supabase
-      .from('correction_requests')
-      .update({ status: 'rejected', reviewed_by: user?.id, reviewed_at: new Date().toISOString() })
-      .eq('id', c.id)
+    const { error: err } = await supabase.rpc('api_reject_correction', {
+      p_correction_id: c.id,
+    })
     if (err) setError(cleanErr(err))
     else await load()
   }

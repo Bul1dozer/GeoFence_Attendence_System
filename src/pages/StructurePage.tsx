@@ -10,7 +10,9 @@ interface Named {
 }
 
 export default function StructurePage() {
-  const { activeOrg } = useAuth()
+  const { activeOrg, activeRole } = useAuth()
+  const [inviteMessage, setInviteMessage] = useState<string | null>(null)
+  const canManageStructure = activeRole === 'owner' || activeRole === 'hr'
   const [depts, setDepts] = useState<Named[]>([])
   const [branches, setBranches] = useState<Named[]>([])
   const [loading, setLoading] = useState(true)
@@ -58,6 +60,16 @@ export default function StructurePage() {
     setBusy(false)
   }
 
+  async function copyInviteCode() {
+    if (!activeOrg?.invite_code) return
+    try {
+      await navigator.clipboard.writeText(activeOrg.invite_code)
+      setInviteMessage('Invite code copied. Share it only with employees you intend to add.')
+    } catch {
+      setInviteMessage(`Copy is unavailable in this browser. Invite code: ${activeOrg.invite_code}`)
+    }
+  }
+
   async function remove(kind: 'dept' | 'branch', id: string) {
     const table = kind === 'dept' ? 'departments' : 'branches'
     const { error: err } = await supabase.from(table).delete().eq('id', id)
@@ -75,6 +87,23 @@ export default function StructurePage() {
       </div>
 
       <ErrorMsg>{error}</ErrorMsg>
+
+      {canManageStructure && (
+        <Card className="p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Employee invitation code</h2>
+              <p className="mt-1 text-xs text-slate-500">
+                Staff can create an account and use this code to join {activeOrg.name}. Existing HR-created employee records are linked by matching email.
+              </p>
+              <p className="mt-2 font-mono text-lg font-semibold tracking-widest text-teal-800">{activeOrg.invite_code}</p>
+              {inviteMessage && <p className="mt-1 text-xs text-teal-700">{inviteMessage}</p>}
+              <p className="mt-2 text-xs text-amber-700">Anyone who has this code can request to join as an employee. Share it privately.</p>
+            </div>
+            <Button size="sm" variant="secondary" onClick={copyInviteCode}>Copy invite code</Button>
+          </div>
+        </Card>
+      )}
 
       {loading ? <Spinner /> : (
         <div className="grid gap-6 lg:grid-cols-2">

@@ -12,6 +12,7 @@ interface Session {
   clock_in_at: string
   clock_out_at: string | null
   late_minutes: number
+  arrival_status: 'early' | 'on_time' | 'late' | 'unscheduled'
   net_minutes: number | null
   status: string
   work_location_id: string | null
@@ -28,6 +29,22 @@ interface ShiftInfo {
   name: string
   start_time: string
   end_time: string
+}
+
+function dateInTimezone(date: Date, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
+function weekdayForDate(isoDate: string): number {
+  const [year, month, day] = isoDate.split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay()
 }
 
 function getPosition(): Promise<GeolocationPosition> {
@@ -72,37 +89,44 @@ export default function MyDayPage() {
         return
       }
 
-      const today = new Date().toISOString().slice(0, 10)
-      const monthStart = new Date(); monthStart.setDate(1)
-      const mStart = monthStart.toISOString().slice(0, 10)
+      const today = dateInTimezone(new Date(), activeOrg.timezone || 'UTC')
+      const mStart = `${today.slice(0, 7)}-01`
+      const weekday = weekdayForDate(today)
 
       const [sessRes, recentRes, locRes, schedRes, monthRes] = await Promise.all([
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).eq('status', 'open').maybeSingle(),
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).gte('shift_date', mStart).order('clock_in_at', { ascending: false }).limit(10),
         supabase.from('work_locations').select('id, name, require_gps, geofence_radius_m').eq('organisation_id', activeOrg.id).order('name'),
-        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', new Date().getDay()).is('effective_to', null).lte('effective_from', today).maybeSingle(),
-        supabase.from('attendance_sessions').select('late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
+        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', weekday).lte('effective_from', today).or(`effective_to.is.null,effective_to.gte.${today}`).order('effective_from', { ascending: false }).limit(1).maybeSingle(),
+        supabase.from('attendance_sessions').select('shift_date, late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
       ])
 
       if (sessRes.error) throw sessRes.error
       if (recentRes.error) throw recentRes.error
       if (locRes.error) throw locRes.error
+      if (schedRes.error) throw schedRes.error
       if (monthRes.error) throw monthRes.error
 
       setOpenSession(sessRes.data ?? null)
       setRecent(recentRes.data ?? [])
       setLocations(locRes.data ?? [])
-      if (locRes.data && locRes.data.length > 0) setLocationId((prev) => prev || locRes.data[0].id)
+      setLocationId((previous) =>
+        locRes.data?.some((location) => location.id === previous)
+          ? previous
+          : locRes.data?.[0]?.id ?? ''
+      )
       const schedData = schedRes.data as { shift_templates: ShiftInfo | ShiftInfo[] } | null
       if (schedData?.shift_templates) {
         const t = Array.isArray(schedData.shift_templates) ? schedData.shift_templates[0] : schedData.shift_templates
         setShift(t)
+      } else {
+        setShift(null)
       }
       const rows = monthRes.data ?? []
       setMonthly({
-        days: rows.filter((r) => r.status === 'complete').length,
+        days: new Set(rows.filter((r) => r.status === 'complete').map((r) => r.shift_date)).size,
         late: rows.reduce((a, r) => a + (r.late_minutes ?? 0), 0),
-        lateDays: rows.filter((r) => (r.late_minutes ?? 0) > 0).length,
+        lateDays: new Set(rows.filter((r) => (r.late_minutes ?? 0) > 0).map((r) => r.shift_date)).size,
         minutes: rows.reduce((a, r) => a + (r.net_minutes ?? 0), 0),
       })
     } catch (err) {
@@ -113,6 +137,25 @@ export default function MyDayPage() {
   }, [activeOrg, user])
 
   useEffect(() => { loadAll() }, [loadAll])
+
+  async function linkEmployeeRecord() {
+    if (!activeOrg?.invite_code) {
+      setError('The organisation invitation code is unavailable. Contact an organisation administrator.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    const { error: rpcErr } = await supabase.rpc('api_join_organisation', {
+      p_code: activeOrg.invite_code,
+    })
+    if (rpcErr) {
+      setError(cleanErr(rpcErr))
+    } else {
+      await loadAll()
+      await refresh()
+    }
+    setBusy(false)
+  }
 
   async function clockIn() {
     if (!locationId) {
@@ -131,7 +174,9 @@ export default function MyDayPage() {
         lat = pos.coords.latitude
         lng = pos.coords.longitude
       }
+      if (!activeOrg) throw new Error('Select an organisation before clocking in')
       const { error: rpcErr } = await supabase.rpc('api_clock_in', {
+        p_organisation_id: activeOrg.id,
         p_work_location_id: locationId,
         p_lat: lat ?? null,
         p_lng: lng ?? null,
@@ -161,7 +206,9 @@ export default function MyDayPage() {
         lat = pos.coords.latitude
         lng = pos.coords.longitude
       }
+      if (!activeOrg) throw new Error('Select an organisation before clocking out')
       const { error: rpcErr } = await supabase.rpc('api_clock_out', {
+        p_organisation_id: activeOrg.id,
         p_lat: lat ?? null,
         p_lng: lng ?? null,
         p_client_at: new Date().toISOString(),
@@ -180,10 +227,19 @@ export default function MyDayPage() {
   if (loading) return <Spinner />
   if (!employeeId) {
     return (
-      <EmptyState
-        title="No employee record in this organisation"
-        hint="Ask your HR administrator to add you to the employee register, or join with your work invite code."
-      />
+      <Card className="p-6 max-w-xl">
+        <h1 className="text-lg font-semibold text-slate-900">No employee record yet</h1>
+        <p className="mt-2 text-sm text-slate-600">
+          Your account belongs to {activeOrg?.name ?? 'this organisation'}, but it is not linked to an employee record.
+          If you are authorised to be recorded as staff, create or link your employee record using your organisation membership.
+        </p>
+        <ErrorMsg>{error}</ErrorMsg>
+        <div className="mt-4">
+          <Button onClick={linkEmployeeRecord} disabled={busy || !activeOrg?.invite_code}>
+            {busy ? 'Linking…' : 'Create or link my employee record'}
+          </Button>
+        </div>
+      </Card>
     )
   }
 
@@ -193,7 +249,7 @@ export default function MyDayPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-slate-900">My day</h1>
-        <p className="text-sm text-slate-500 mt-0.5">{fmtDate(new Date().toISOString().slice(0, 10))}</p>
+        <p className="text-sm text-slate-500 mt-0.5">{fmtDate(dateInTimezone(new Date(), activeOrg?.timezone || 'UTC'))}</p>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -215,7 +271,13 @@ export default function MyDayPage() {
                     On duty since {fmtTime(openSession.clock_in_at)} at {locName(openSession.work_location_id)}
                   </span>
                 </div>
-                {openSession.late_minutes > 0 && (
+                {openSession.arrival_status === 'early' && (
+                  <p className="text-xs text-emerald-700 mt-1">You arrived early.</p>
+                )}
+                {openSession.arrival_status === 'on_time' && (
+                  <p className="text-xs text-emerald-700 mt-1">Your arrival was on time.</p>
+                )}
+                {openSession.arrival_status === 'late' && (
                   <p className="text-xs text-amber-700 mt-1">Recorded {openSession.late_minutes} min late.</p>
                 )}
               </div>
@@ -268,7 +330,9 @@ export default function MyDayPage() {
                   </div>
                   <div className="text-right">
                     {s.status === 'open' && <Badge tone="info">On duty</Badge>}
-                    {s.status === 'complete' && (s.late_minutes > 0 ? <Badge tone="warning">Late {s.late_minutes}m</Badge> : <Badge tone="success">On time</Badge>)}
+                    {s.status === 'complete' && s.arrival_status === 'early' && <Badge tone="success">Early</Badge>}
+                    {s.status === 'complete' && s.arrival_status === 'on_time' && <Badge tone="success">On time</Badge>}
+                    {s.status === 'complete' && s.arrival_status === 'late' && <Badge tone="warning">Late {s.late_minutes}m</Badge>}
                     {s.status !== 'open' && s.status !== 'complete' && <Badge>{s.status.replace('_', ' ')}</Badge>}
                   </div>
                 </li>
