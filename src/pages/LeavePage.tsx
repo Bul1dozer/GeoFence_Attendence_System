@@ -81,12 +81,14 @@ export default function LeavePage() {
     if (!activeOrg || !myEmployeeId) return
     setBusy(true)
     setModalError(null)
-    const days = daysBetween(form.start_date, form.end_date)
-    if (days <= 0) {
-      setModalError('End date must be on or after start date (working days counted, weekends excluded)')
+    if (!form.start_date || !form.end_date || form.end_date < form.start_date) {
+      setModalError('End date must be on or after start date')
       setBusy(false)
       return
     }
+    // This client estimate is informational. The database trigger calculates
+    // the authoritative number of days using the employee's assigned schedule.
+    const days = daysBetween(form.start_date, form.end_date)
     const { error: err } = await supabase.from('leave_requests').insert({
       organisation_id: activeOrg.id,
       employee_id: myEmployeeId,
