@@ -229,7 +229,7 @@ export default function LeavePage() {
             <Label htmlFor="rs">Reason</Label>
             <Textarea id="rs" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} rows={3} placeholder="Optional details for your reviewer" />
           </div>
-          <p className="text-xs text-slate-400">Working days are counted automatically; weekends are excluded.</p>
+          <p className="text-xs text-slate-400">The server calculates the requested days from your assigned working schedule. If no schedule is assigned, weekdays are used as the fallback.</p>
           <ErrorMsg>{modalError}</ErrorMsg>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setModalOpen(false)}>Cancel</Button>
