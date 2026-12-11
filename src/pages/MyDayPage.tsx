@@ -96,7 +96,7 @@ export default function MyDayPage() {
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).eq('status', 'open').maybeSingle(),
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).gte('shift_date', mStart).order('clock_in_at', { ascending: false }).limit(10),
         supabase.from('work_locations').select('id, name, require_gps, geofence_radius_m').eq('organisation_id', activeOrg.id).order('name'),
-        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', weekday).is('effective_to', null).lte('effective_from', today).order('effective_from', { ascending: false }).limit(1).maybeSingle(),
+        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', weekday).lte('effective_from', today).or(`effective_to.is.null,effective_to.gte.${today}`).order('effective_from', { ascending: false }).limit(1).maybeSingle(),
         supabase.from('attendance_sessions').select('late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
       ])
 
@@ -109,11 +109,17 @@ export default function MyDayPage() {
       setOpenSession(sessRes.data ?? null)
       setRecent(recentRes.data ?? [])
       setLocations(locRes.data ?? [])
-      if (locRes.data && locRes.data.length > 0) setLocationId((prev) => prev || locRes.data[0].id)
+      setLocationId((previous) =>
+        locRes.data?.some((location) => location.id === previous)
+          ? previous
+          : locRes.data?.[0]?.id ?? ''
+      )
       const schedData = schedRes.data as { shift_templates: ShiftInfo | ShiftInfo[] } | null
       if (schedData?.shift_templates) {
         const t = Array.isArray(schedData.shift_templates) ? schedData.shift_templates[0] : schedData.shift_templates
         setShift(t)
+      } else {
+        setShift(null)
       }
       const rows = monthRes.data ?? []
       setMonthly({
