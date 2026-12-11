@@ -12,6 +12,7 @@ interface Session {
   clock_in_at: string
   clock_out_at: string | null
   late_minutes: number
+  arrival_status: 'early' | 'on_time' | 'late' | 'unscheduled'
   net_minutes: number | null
   status: string
   work_location_id: string | null
@@ -97,7 +98,7 @@ export default function MyDayPage() {
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).gte('shift_date', mStart).order('clock_in_at', { ascending: false }).limit(10),
         supabase.from('work_locations').select('id, name, require_gps, geofence_radius_m').eq('organisation_id', activeOrg.id).order('name'),
         supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', weekday).lte('effective_from', today).or(`effective_to.is.null,effective_to.gte.${today}`).order('effective_from', { ascending: false }).limit(1).maybeSingle(),
-        supabase.from('attendance_sessions').select('late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
+        supabase.from('attendance_sessions').select('shift_date, late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
       ])
 
       if (sessRes.error) throw sessRes.error
@@ -242,7 +243,13 @@ export default function MyDayPage() {
                     On duty since {fmtTime(openSession.clock_in_at)} at {locName(openSession.work_location_id)}
                   </span>
                 </div>
-                {openSession.late_minutes > 0 && (
+                {openSession.arrival_status === 'early' && (
+                  <p className="text-xs text-emerald-700 mt-1">You arrived early.</p>
+                )}
+                {openSession.arrival_status === 'on_time' && (
+                  <p className="text-xs text-emerald-700 mt-1">Your arrival was on time.</p>
+                )}
+                {openSession.arrival_status === 'late' && (
                   <p className="text-xs text-amber-700 mt-1">Recorded {openSession.late_minutes} min late.</p>
                 )}
               </div>
@@ -295,7 +302,9 @@ export default function MyDayPage() {
                   </div>
                   <div className="text-right">
                     {s.status === 'open' && <Badge tone="info">On duty</Badge>}
-                    {s.status === 'complete' && (s.late_minutes > 0 ? <Badge tone="warning">Late {s.late_minutes}m</Badge> : <Badge tone="success">On time</Badge>)}
+                    {s.status === 'complete' && s.arrival_status === 'early' && <Badge tone="success">Early</Badge>}
+                    {s.status === 'complete' && s.arrival_status === 'on_time' && <Badge tone="success">On time</Badge>}
+                    {s.status === 'complete' && s.arrival_status === 'late' && <Badge tone="warning">Late {s.late_minutes}m</Badge>}
                     {s.status !== 'open' && s.status !== 'complete' && <Badge>{s.status.replace('_', ' ')}</Badge>}
                   </div>
                 </li>
