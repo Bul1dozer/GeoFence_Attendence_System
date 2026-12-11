@@ -221,7 +221,7 @@ export default function MyDayPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-slate-900">My day</h1>
-        <p className="text-sm text-slate-500 mt-0.5">{fmtDate(new Date().toISOString().slice(0, 10))}</p>
+        <p className="text-sm text-slate-500 mt-0.5">{fmtDate(dateInTimezone(new Date(), activeOrg?.timezone || 'UTC'))}</p>
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
