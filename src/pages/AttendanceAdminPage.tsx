@@ -11,6 +11,7 @@ interface SessionRow {
   clock_in_at: string
   clock_out_at: string | null
   late_minutes: number
+  arrival_status: 'early' | 'on_time' | 'late' | 'unscheduled'
   gross_minutes: number | null
   net_minutes: number | null
   status: string
@@ -18,6 +19,17 @@ interface SessionRow {
   clock_in_distance_m: number | null
   employees: { first_name: string; last_name: string; employee_code: string }[] | null
   work_locations: { name: string }[] | null
+}
+
+function dateInTimezone(date: Date, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}`
 }
 
 export default function AttendanceAdminPage() {
@@ -28,7 +40,7 @@ export default function AttendanceAdminPage() {
   const [dateFrom, setDateFrom] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
 
-  const today = new Date().toISOString().slice(0, 10)
+  const today = dateInTimezone(new Date(), activeOrg?.timezone || 'UTC')
 
   useEffect(() => {
     if (!dateFrom) setDateFrom(today)
@@ -41,7 +53,7 @@ export default function AttendanceAdminPage() {
     try {
       let q = supabase
         .from('attendance_sessions')
-        .select('id, shift_date, clock_in_at, clock_out_at, late_minutes, gross_minutes, net_minutes, status, clock_in_verification, clock_in_distance_m, employees(first_name, last_name, employee_code), work_locations(name)')
+        .select('id, shift_date, clock_in_at, clock_out_at, late_minutes, arrival_status, gross_minutes, net_minutes, status, clock_in_verification, clock_in_distance_m, employees(first_name, last_name, employee_code), work_locations(name)')
         .eq('organisation_id', activeOrg.id)
         .order('clock_in_at', { ascending: false })
         .limit(200)
@@ -171,7 +183,7 @@ export default function AttendanceAdminPage() {
                     </td>
                     <td className="px-5 py-3">
                       {r.status === 'open' && <Badge tone="info">On duty</Badge>}
-                      {r.status === 'complete' && <Badge tone="success">Complete</Badge>}
+                      {r.status === 'complete' && <Badge tone="success">{r.arrival_status === 'early' ? 'Complete · Early' : r.arrival_status === 'late' ? `Complete · Late ${r.late_minutes}m` : 'Complete · On time'}</Badge>}
                       {r.status === 'incomplete' && <Badge tone="warning">Incomplete</Badge>}
                       {r.status === 'pending_correction' && <Badge tone="danger">Pending correction</Badge>}
                     </td>
