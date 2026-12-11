@@ -30,6 +30,22 @@ interface ShiftInfo {
   end_time: string
 }
 
+function dateInTimezone(date: Date, timezone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date)
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]))
+  return `${values.year}-${values.month}-${values.day}`
+}
+
+function weekdayForDate(isoDate: string): number {
+  const [year, month, day] = isoDate.split('-').map(Number)
+  return new Date(Date.UTC(year, month - 1, day)).getUTCDay()
+}
+
 function getPosition(): Promise<GeolocationPosition> {
   return new Promise((resolve, reject) => {
     if (!('geolocation' in navigator)) {
@@ -72,21 +88,22 @@ export default function MyDayPage() {
         return
       }
 
-      const today = new Date().toISOString().slice(0, 10)
-      const monthStart = new Date(); monthStart.setDate(1)
-      const mStart = monthStart.toISOString().slice(0, 10)
+      const today = dateInTimezone(new Date(), activeOrg.timezone || 'UTC')
+      const mStart = `${today.slice(0, 7)}-01`
+      const weekday = weekdayForDate(today)
 
       const [sessRes, recentRes, locRes, schedRes, monthRes] = await Promise.all([
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).eq('status', 'open').maybeSingle(),
         supabase.from('attendance_sessions').select('*').eq('employee_id', emp.id).gte('shift_date', mStart).order('clock_in_at', { ascending: false }).limit(10),
         supabase.from('work_locations').select('id, name, require_gps, geofence_radius_m').eq('organisation_id', activeOrg.id).order('name'),
-        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', new Date().getDay()).is('effective_to', null).lte('effective_from', today).maybeSingle(),
+        supabase.from('schedule_assignments').select('shift_templates(name, start_time, end_time)').eq('employee_id', emp.id).eq('weekday', weekday).is('effective_to', null).lte('effective_from', today).order('effective_from', { ascending: false }).limit(1).maybeSingle(),
         supabase.from('attendance_sessions').select('late_minutes, net_minutes, status').eq('employee_id', emp.id).gte('shift_date', mStart),
       ])
 
       if (sessRes.error) throw sessRes.error
       if (recentRes.error) throw recentRes.error
       if (locRes.error) throw locRes.error
+      if (schedRes.error) throw schedRes.error
       if (monthRes.error) throw monthRes.error
 
       setOpenSession(sessRes.data ?? null)
@@ -100,9 +117,9 @@ export default function MyDayPage() {
       }
       const rows = monthRes.data ?? []
       setMonthly({
-        days: rows.filter((r) => r.status === 'complete').length,
+        days: new Set(rows.filter((r) => r.status === 'complete').map((r) => r.shift_date)).size,
         late: rows.reduce((a, r) => a + (r.late_minutes ?? 0), 0),
-        lateDays: rows.filter((r) => (r.late_minutes ?? 0) > 0).length,
+        lateDays: new Set(rows.filter((r) => (r.late_minutes ?? 0) > 0).map((r) => r.shift_date)).size,
         minutes: rows.reduce((a, r) => a + (r.net_minutes ?? 0), 0),
       })
     } catch (err) {
@@ -131,7 +148,9 @@ export default function MyDayPage() {
         lat = pos.coords.latitude
         lng = pos.coords.longitude
       }
+      if (!activeOrg) throw new Error('Select an organisation before clocking in')
       const { error: rpcErr } = await supabase.rpc('api_clock_in', {
+        p_organisation_id: activeOrg.id,
         p_work_location_id: locationId,
         p_lat: lat ?? null,
         p_lng: lng ?? null,
@@ -161,7 +180,9 @@ export default function MyDayPage() {
         lat = pos.coords.latitude
         lng = pos.coords.longitude
       }
+      if (!activeOrg) throw new Error('Select an organisation before clocking out')
       const { error: rpcErr } = await supabase.rpc('api_clock_out', {
+        p_organisation_id: activeOrg.id,
         p_lat: lat ?? null,
         p_lng: lng ?? null,
         p_client_at: new Date().toISOString(),
