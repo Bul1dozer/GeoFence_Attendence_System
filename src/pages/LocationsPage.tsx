@@ -200,7 +200,7 @@ export default function LocationsPage() {
               </label>
             ))}
             <p className="text-xs text-slate-400">
-              Network, QR and NFC options configure the workplace policy; GPS geofence verification is enforced for every clock-in at sites that enable it.
+              GPS is the only verification method connected in this web build. If QR, network or NFC is enabled, the server will reject clock-in until that integration is deployed. Do not enable unavailable methods for a live workplace.
             </p>
           </fieldset>
           <ErrorMsg>{modalError}</ErrorMsg>
