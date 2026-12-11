@@ -1213,3 +1213,63 @@ create policy "Users update own notifications"
 
 revoke update on public.notifications from authenticated;
 grant update (read_at) on public.notifications to authenticated;
+
+
+-- Validate the organisation time zone at creation so every subsequent date
+-- and shift calculation has a real PostgreSQL/IANA time-zone identifier.
+create or replace function public.api_create_organisation(
+  p_name text,
+  p_timezone text default 'Africa/Windhoek'
+)
+returns public.organisations
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user uuid := auth.uid();
+  v_org public.organisations;
+  v_name text := trim(coalesce(p_name, ''));
+  v_timezone text := coalesce(nullif(trim(p_timezone), ''), 'Africa/Windhoek');
+begin
+  if v_user is null then
+    raise exception 'UNAUTHENTICATED: sign in first';
+  end if;
+  if char_length(v_name) < 2 or char_length(v_name) > 120 then
+    raise exception 'NAME_INVALID: organisation name must contain between 2 and 120 characters';
+  end if;
+  if not exists (select 1 from pg_timezone_names where name = v_timezone) then
+    raise exception 'TIMEZONE_INVALID: choose a valid IANA time zone, for example Africa/Windhoek';
+  end if;
+
+  insert into public.organisations (name, timezone)
+  values (v_name, v_timezone)
+  returning * into v_org;
+
+  insert into public.organisation_memberships (organisation_id, user_id, role)
+  values (v_org.id, v_user, 'owner');
+
+  insert into public.leave_types (organisation_id, name, days_per_year, paid) values
+    (v_org.id, 'Annual leave', 20, true),
+    (v_org.id, 'Sick leave', 10, true),
+    (v_org.id, 'Unpaid leave', 0, false);
+
+  insert into public.shift_templates (
+    organisation_id, name, start_time, end_time, grace_minutes, unpaid_break_minutes
+  )
+  values (v_org.id, 'Day shift', '08:00', '17:00', 10, 60);
+
+  insert into public.audit_logs (
+    organisation_id, actor_id, action, entity, entity_id, metadata
+  )
+  values (
+    v_org.id, v_user, 'organisation.created', 'organisation', v_org.id::text,
+    jsonb_build_object('name', v_org.name, 'timezone', v_org.timezone)
+  );
+
+  return v_org;
+end;
+$$;
+
+revoke execute on function public.api_create_organisation(text, text) from public, anon;
+grant execute on function public.api_create_organisation(text, text) to authenticated;
