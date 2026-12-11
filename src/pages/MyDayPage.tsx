@@ -138,6 +138,25 @@ export default function MyDayPage() {
 
   useEffect(() => { loadAll() }, [loadAll])
 
+  async function linkEmployeeRecord() {
+    if (!activeOrg?.invite_code) {
+      setError('The organisation invitation code is unavailable. Contact an organisation administrator.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    const { error: rpcErr } = await supabase.rpc('api_join_organisation', {
+      p_code: activeOrg.invite_code,
+    })
+    if (rpcErr) {
+      setError(cleanErr(rpcErr))
+    } else {
+      await loadAll()
+      await refresh()
+    }
+    setBusy(false)
+  }
+
   async function clockIn() {
     if (!locationId) {
       setError('Choose the workplace you are clocking in at')
@@ -208,10 +227,19 @@ export default function MyDayPage() {
   if (loading) return <Spinner />
   if (!employeeId) {
     return (
-      <EmptyState
-        title="No employee record in this organisation"
-        hint="Ask your HR administrator to add you to the employee register, or join with your work invite code."
-      />
+      <Card className="p-6 max-w-xl">
+        <h1 className="text-lg font-semibold text-slate-900">No employee record yet</h1>
+        <p className="mt-2 text-sm text-slate-600">
+          Your account belongs to {activeOrg?.name ?? 'this organisation'}, but it is not linked to an employee record.
+          If you are authorised to be recorded as staff, create or link your employee record using your organisation membership.
+        </p>
+        <ErrorMsg>{error}</ErrorMsg>
+        <div className="mt-4">
+          <Button onClick={linkEmployeeRecord} disabled={busy || !activeOrg?.invite_code}>
+            {busy ? 'Linking…' : 'Create or link my employee record'}
+          </Button>
+        </div>
+      </Card>
     )
   }
 
