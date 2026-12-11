@@ -1196,3 +1196,20 @@ create policy "Audit readers can see organisation actors"
         and viewer.role in ('owner','hr','auditor')
     )
   );
+
+
+-- Audit records are written only by trusted server-side database functions.
+-- Do not expose the generic audit helper to a browser-authenticated client.
+revoke execute on function public.api_audit(uuid, text, text, text, jsonb)
+  from public, anon, authenticated;
+
+-- Employees may mark their own notifications as read, but cannot rewrite
+-- notification content or move a notification between organisations.
+drop policy if exists "Users update own notifications" on public.notifications;
+create policy "Users update own notifications"
+  on public.notifications for update to authenticated
+  using (user_id = auth.uid() and organisation_id in (select public.my_org_ids()))
+  with check (user_id = auth.uid() and organisation_id in (select public.my_org_ids()));
+
+revoke update on public.notifications from authenticated;
+grant update (read_at) on public.notifications to authenticated;
