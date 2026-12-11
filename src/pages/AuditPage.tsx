@@ -12,7 +12,7 @@ interface AuditRow {
   entity_id: string | null
   metadata: Record<string, unknown>
   created_at: string
-  profiles: { full_name: string; email: string }[] | null
+  profiles: { full_name: string; email: string } | null
 }
 
 export default function AuditPage() {
@@ -67,7 +67,7 @@ export default function AuditPage() {
                     <span className="text-slate-500"> on {r.entity.replace('_', ' ')}</span>
                   </p>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    {r.profiles?.[0] ? `${r.profiles[0].full_name || r.profiles[0].email}` : 'System'} · {fmtDateTime(r.created_at)}
+                    {r.profiles ? `${r.profiles.full_name || r.profiles.email}` : 'System'} · {fmtDateTime(r.created_at)}
                   </p>
                 </div>
                 <Badge>{r.entity.replace('_', ' ')}</Badge>
