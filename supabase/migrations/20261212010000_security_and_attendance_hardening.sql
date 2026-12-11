@@ -928,3 +928,119 @@ create policy "Employees create own correction_requests"
         and s.organisation_id = correction_requests.organisation_id
     )
   );
+
+
+-- ---------------------------------------------------------------------------
+-- Validate leave submissions on the server. The browser-provided "days"
+-- value is informational only and is recalculated from assigned workdays
+-- where a schedule exists (Monday-Friday fallback for unscheduled employees).
+-- ---------------------------------------------------------------------------
+
+create or replace function public.validate_leave_request()
+returns trigger
+language plpgsql
+set search_path = public, pg_temp
+as $$
+declare
+  v_has_schedule boolean;
+  v_workdays integer;
+begin
+  if new.start_date is null or new.end_date is null or new.end_date < new.start_date then
+    raise exception 'LEAVE_DATES_INVALID: end date must be on or after start date';
+  end if;
+  if length(coalesce(new.reason, '')) > 2000 then
+    raise exception 'LEAVE_REASON_TOO_LONG: leave reason must be 2000 characters or fewer';
+  end if;
+  if new.status <> 'pending' or new.reviewed_by is not null or new.reviewed_at is not null then
+    raise exception 'LEAVE_REVIEW_PROTECTED: employees can only submit pending leave requests';
+  end if;
+
+  select exists (
+    select 1 from public.schedule_assignments sa
+    where sa.employee_id = new.employee_id
+      and sa.organisation_id = new.organisation_id
+      and sa.effective_from <= new.end_date
+      and (sa.effective_to is null or sa.effective_to >= new.start_date)
+  ) into v_has_schedule;
+
+  if v_has_schedule then
+    select count(*)::integer into v_workdays
+    from generate_series(new.start_date, new.end_date, interval '1 day') as d(day)
+    where exists (
+      select 1 from public.schedule_assignments sa
+      where sa.employee_id = new.employee_id
+        and sa.organisation_id = new.organisation_id
+        and sa.weekday = extract(dow from d.day)::smallint
+        and sa.effective_from <= d.day::date
+        and (sa.effective_to is null or sa.effective_to >= d.day::date)
+    );
+  else
+    select count(*)::integer into v_workdays
+    from generate_series(new.start_date, new.end_date, interval '1 day') as d(day)
+    where extract(isodow from d.day) between 1 and 5;
+  end if;
+
+  if v_workdays < 1 or v_workdays > 366 then
+    raise exception 'LEAVE_DURATION_INVALID: request must contain between 1 and 366 scheduled working days';
+  end if;
+
+  if exists (
+    select 1 from public.leave_requests lr
+    where lr.employee_id = new.employee_id
+      and lr.organisation_id = new.organisation_id
+      and lr.status in ('pending','approved')
+      and daterange(lr.start_date, lr.end_date, '[]') && daterange(new.start_date, new.end_date, '[]')
+  ) then
+    raise exception 'LEAVE_OVERLAP: another pending or approved leave request overlaps these dates';
+  end if;
+
+  new.days := v_workdays;
+  return new;
+end;
+$$;
+
+drop trigger if exists validate_leave_request_before_insert on public.leave_requests;
+create trigger validate_leave_request_before_insert
+  before insert on public.leave_requests
+  for each row execute function public.validate_leave_request();
+
+-- Prevent clients from submitting pre-approved leave or pre-reviewed
+-- corrections by writing status/reviewer columns directly.
+drop policy if exists "Employees create own leave_requests" on public.leave_requests;
+create policy "Employees create own leave_requests"
+  on public.leave_requests for insert to authenticated
+  with check (
+    organisation_id in (select public.my_org_ids())
+    and status = 'pending'
+    and reviewed_by is null
+    and reviewed_at is null
+    and exists (
+      select 1 from public.employees e
+      where e.id = leave_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = leave_requests.organisation_id
+    )
+  );
+
+drop policy if exists "Employees create own correction_requests" on public.correction_requests;
+create policy "Employees create own correction_requests"
+  on public.correction_requests for insert to authenticated
+  with check (
+    organisation_id in (select public.my_org_ids())
+    and status = 'pending'
+    and requested_by = auth.uid()
+    and reviewed_by is null
+    and reviewed_at is null
+    and exists (
+      select 1 from public.employees e
+      where e.id = correction_requests.employee_id
+        and e.user_id = auth.uid()
+        and e.organisation_id = correction_requests.organisation_id
+    )
+    and exists (
+      select 1 from public.attendance_sessions s
+      where s.id = correction_requests.session_id
+        and s.employee_id = correction_requests.employee_id
+        and s.organisation_id = correction_requests.organisation_id
+    )
+  );
